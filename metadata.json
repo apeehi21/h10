@@ -1,0 +1,6 @@
+{
+  "name": "Our Little World",
+  "description": "A cozy multiplayer 3D open-world social life simulation where up to four friends explore, interact, and hang out together in private starlit towns.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
