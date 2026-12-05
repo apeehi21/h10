@@ -80,37 +80,81 @@ export function saveLocalProfile(profile: PlayerProfile): void {
   }
 }
 
+export interface SaveSettingsResult {
+  ok: boolean;
+  error?: string;
+}
+
+function sanitizeGraphicsQuality(input: unknown): GameSettings['graphicsQuality'] {
+  if (input === 'low' || input === 'medium' || input === 'high') {
+    return input;
+  }
+  // Migrate legacy 'balanced' preference cleanly to 'medium'
+  if (input === 'balanced') {
+    return 'medium';
+  }
+  return DEFAULT_SETTINGS.graphicsQuality;
+}
+
 export function loadSettings(): GameSettings {
   try {
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
-    const parsed = JSON.parse(raw) as Partial<GameSettings>;
+    const parsed = JSON.parse(raw) as Partial<GameSettings> & { graphicsQuality?: unknown };
     return {
+      masterVolume:
+        typeof parsed.masterVolume === 'number' && Number.isFinite(parsed.masterVolume)
+          ? Math.max(0, Math.min(1, parsed.masterVolume))
+          : DEFAULT_SETTINGS.masterVolume,
       musicVolume:
-        typeof parsed.musicVolume === 'number'
+        typeof parsed.musicVolume === 'number' && Number.isFinite(parsed.musicVolume)
           ? Math.max(0, Math.min(1, parsed.musicVolume))
           : DEFAULT_SETTINGS.musicVolume,
       sfxVolume:
-        typeof parsed.sfxVolume === 'number'
+        typeof parsed.sfxVolume === 'number' && Number.isFinite(parsed.sfxVolume)
           ? Math.max(0, Math.min(1, parsed.sfxVolume))
           : DEFAULT_SETTINGS.sfxVolume,
       muted: Boolean(parsed.muted),
+      selectedTrackIndex:
+        typeof parsed.selectedTrackIndex === 'number' && Number.isInteger(parsed.selectedTrackIndex)
+          ? Math.max(0, Math.min(3, parsed.selectedTrackIndex))
+          : DEFAULT_SETTINGS.selectedTrackIndex,
       cameraSensitivity:
-        typeof parsed.cameraSensitivity === 'number'
+        typeof parsed.cameraSensitivity === 'number' && Number.isFinite(parsed.cameraSensitivity)
           ? Math.max(0.4, Math.min(2.0, parsed.cameraSensitivity))
           : DEFAULT_SETTINGS.cameraSensitivity,
-      graphicsQuality: parsed.graphicsQuality === 'balanced' ? 'balanced' : 'high',
+      graphicsQuality: sanitizeGraphicsQuality(parsed.graphicsQuality),
       showDesktopJoystick: Boolean(parsed.showDesktopJoystick),
+      interactionRadius:
+        typeof parsed.interactionRadius === 'number' && Number.isFinite(parsed.interactionRadius)
+          ? Math.max(2.5, Math.min(7.0, parsed.interactionRadius))
+          : DEFAULT_SETTINGS.interactionRadius,
+      showInteractionRing:
+        typeof parsed.showInteractionRing === 'boolean'
+          ? parsed.showInteractionRing
+          : DEFAULT_SETTINGS.showInteractionRing,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
 }
 
-export function saveSettings(settings: GameSettings): void {
+export function saveSettings(settings: GameSettings): SaveSettingsResult {
   try {
-    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    const serialized = JSON.stringify(settings);
+    window.localStorage.setItem(SETTINGS_STORAGE_KEY, serialized);
+    const verified = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (verified !== serialized) {
+      return {
+        ok: false,
+        error: 'Settings could not be verified in browser storage.',
+      };
+    }
+    return { ok: true };
   } catch {
-    // Ignore storage errors
+    return {
+      ok: false,
+      error: 'Unable to save settings in this browser storage context.',
+    };
   }
 }

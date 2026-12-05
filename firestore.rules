@@ -3,6 +3,8 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     // Pillar 0: Global default-deny safety net
+    // All collections outside /profiles/{userId} (including any legacy temporary room/chat paths)
+    // are strictly denied. Temporary multiplayer room state lives strictly in WebSocket server memory.
     match /{document=**} {
       allow read, write: if false;
     }
@@ -28,10 +30,6 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isValidRoomCode(code) {
-      return code is string && code.size() == 6 && code.matches('^[0-9]{6}$');
-    }
-
     function isValidHexColor(val) {
       return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
     }
@@ -40,7 +38,7 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.uid == userId;
     }
 
-    // --- Entity Validation Blueprints (Anti-Update-Gap) ---
+    // --- Entity Validation Blueprint (Anti-Update-Gap) ---
     function isValidProfile(data, userId) {
       return data.keys().hasAll([
           'uid', 'name', 'characterType', 'skinTone', 'hairStyle', 'hairColor',
@@ -75,81 +73,7 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidRoom(data, roomCode) {
-      return data.keys().hasAll([
-          'roomCode', 'hostId', 'status', 'maxPlayers',
-          'memberIds', 'gazeboLightsOn', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'roomCode', 'hostId', 'status', 'maxPlayers',
-          'memberIds', 'gazeboLightsOn', 'createdAt', 'updatedAt'
-        ])
-        && data.roomCode is string
-        && data.roomCode == roomCode
-        && isValidRoomCode(data.roomCode)
-        && data.hostId is string
-        && isValidId(data.hostId)
-        && data.status is string
-        && data.status in ['active', 'closed']
-        && data.maxPlayers is int
-        && data.maxPlayers == 4
-        && data.memberIds is list
-        && data.memberIds.size() >= 1
-        && data.memberIds.size() <= 4
-        && isValidId(data.memberIds[0])
-        && (data.memberIds.size() < 2 || isValidId(data.memberIds[1]))
-        && (data.memberIds.size() < 3 || isValidId(data.memberIds[2]))
-        && (data.memberIds.size() < 4 || isValidId(data.memberIds[3]))
-        && data.gazeboLightsOn is bool
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidChatMessage(data, roomCode) {
-      return data.keys().hasAll(['roomCode', 'senderId', 'senderName', 'text', 'createdAt'])
-        && data.keys().hasOnly(['roomCode', 'senderId', 'senderName', 'text', 'createdAt'])
-        && data.roomCode is string
-        && data.roomCode == roomCode
-        && isValidRoomCode(data.roomCode)
-        && data.senderId is string
-        && data.senderId == request.auth.uid
-        && isValidId(data.senderId)
-        && data.senderName is string
-        && data.senderName.size() >= 1
-        && data.senderName.size() <= 20
-        && data.text is string
-        && data.text.size() >= 1
-        && data.text.size() <= 200
-        && data.createdAt is timestamp;
-    }
-
-    function isValidMoment(data, roomCode) {
-      return data.keys().hasAll(['roomCode', 'kind', 'actorId', 'actorName', 'location', 'createdAt'])
-        && data.keys().hasOnly(['roomCode', 'kind', 'actorId', 'actorName', 'location', 'createdAt'])
-        && data.roomCode is string
-        && data.roomCode == roomCode
-        && isValidRoomCode(data.roomCode)
-        && data.kind is string
-        && data.kind in ['fireworks', 'coffee_served', 'gazebo_lights', 'highfive_spark', 'photo_flash']
-        && data.actorId is string
-        && data.actorId == request.auth.uid
-        && isValidId(data.actorId)
-        && data.actorName is string
-        && data.actorName.size() >= 1
-        && data.actorName.size() <= 20
-        && data.location is string
-        && data.location in ['courtyard', 'romantic_house', 'coffee_shop', 'moonlight_beach', 'love_garden', 'fun_fair']
-        && data.createdAt is timestamp;
-    }
-
-    // Master Gate helper for room subcollections (checks exists() before get())
-    function isActiveRoomMember(roomCode) {
-      return exists(/databases/$(database)/documents/rooms/$(roomCode))
-        && get(/databases/$(database)/documents/rooms/$(roomCode)).data.status == 'active'
-        && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberIds;
-    }
-
-    // --- Collection 1: Owner-Only Player Profiles (Zero PII) ---
+    // --- Owner-Only Player Profiles (Zero PII, No Public Listing) ---
     match /profiles/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -172,115 +96,6 @@ service cloud.firestore {
         ]);
 
       allow delete: if isValidId(userId) && isOwner(userId);
-    }
-
-    // --- Collection 2: Private 6-Digit Multiplayer Rooms ---
-    match /rooms/{roomCode} {
-      // No public room browser: listing rooms is strictly forbidden
-      allow list: if false;
-
-      // Only verified users who already know the exact 6-digit code may fetch it
-      allow get: if isVerifiedUser() && isValidRoomCode(roomCode);
-
-      allow create: if isVerifiedUser()
-        && isValidRoomCode(roomCode)
-        && isValidRoom(incoming(), roomCode)
-        && incoming().hostId == request.auth.uid
-        && incoming().status == 'active'
-        && incoming().memberIds.size() == 1
-        && incoming().memberIds[0] == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-
-      // Action-Based Update Pattern with Terminal State Locking (closed rooms cannot be modified)
-      allow update: if isVerifiedUser()
-        && isValidRoomCode(roomCode)
-        && isValidRoom(incoming(), roomCode)
-        && existing().status == 'active'
-        && incoming().roomCode == existing().roomCode
-        && incoming().hostId == existing().hostId
-        && incoming().maxPlayers == existing().maxPlayers
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          // Action 1: Join private room (enforce max 4 players & only add self)
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
-            && existing().memberIds.size() < 4
-            && !(request.auth.uid in existing().memberIds)
-            && request.auth.uid in incoming().memberIds
-            && incoming().memberIds.size() == existing().memberIds.size() + 1
-            && incoming().memberIds.hasAll(existing().memberIds)
-          )
-          ||
-          // Action 2: Leave private room (only remove self while >= 1 member remains)
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
-            && request.auth.uid in existing().memberIds
-            && !(request.auth.uid in incoming().memberIds)
-            && incoming().memberIds.size() == existing().memberIds.size() - 1
-            && existing().memberIds.hasAll(incoming().memberIds)
-          )
-          ||
-          // Action 3: Room member toggles Love Garden gazebo fairy lights
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly(['gazeboLightsOn', 'updatedAt'])
-            && request.auth.uid in existing().memberIds
-          )
-          ||
-          // Action 4: Room host closes the room (Terminal State)
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-            && existing().hostId == request.auth.uid
-            && incoming().status == 'closed'
-          )
-        );
-
-      allow delete: if false;
-
-      // --- Subcollection 2a: Room-Scoped Chat History (Master Gate) ---
-      match /messages/{messageId} {
-        allow get: if isVerifiedUser()
-          && isValidRoomCode(roomCode)
-          && isValidId(messageId)
-          && isActiveRoomMember(roomCode);
-
-        allow list: if isVerifiedUser()
-          && isValidRoomCode(roomCode)
-          && resource.data.roomCode == roomCode
-          && isActiveRoomMember(roomCode);
-
-        allow create: if isVerifiedUser()
-          && isValidRoomCode(roomCode)
-          && isValidId(messageId)
-          && isValidChatMessage(incoming(), roomCode)
-          && incoming().createdAt == request.time
-          && isActiveRoomMember(roomCode);
-
-        allow update, delete: if false;
-      }
-
-      // --- Subcollection 2b: Shared World Moments Log (Master Gate) ---
-      match /moments/{momentId} {
-        allow get: if isVerifiedUser()
-          && isValidRoomCode(roomCode)
-          && isValidId(momentId)
-          && isActiveRoomMember(roomCode);
-
-        allow list: if isVerifiedUser()
-          && isValidRoomCode(roomCode)
-          && resource.data.roomCode == roomCode
-          && isActiveRoomMember(roomCode);
-
-        allow create: if isVerifiedUser()
-          && isValidRoomCode(roomCode)
-          && isValidId(momentId)
-          && isValidMoment(incoming(), roomCode)
-          && incoming().createdAt == request.time
-          && isActiveRoomMember(roomCode);
-
-        allow update, delete: if false;
-      }
     }
   }
 }

@@ -23,6 +23,7 @@ interface CachedClips {
   run: THREE.AnimationClip;
   jump: THREE.AnimationClip;
   sit: THREE.AnimationClip;
+  sleep: THREE.AnimationClip;
   wave: THREE.AnimationClip;
   highfive: THREE.AnimationClip;
   dance: THREE.AnimationClip;
@@ -71,6 +72,10 @@ function getSharedChibiClips(): CachedClips {
       [0, 0.465, 0],
       [0, 0.44, 0],
     ]),
+    qTrack('Hips', [0, 2.4], [
+      [0, 0, 0],
+      [0, 0, 0],
+    ]),
     qTrack('Spine', [0, 1.2, 2.4], [
       [0.02, 0, 0],
       [-0.02, 0, 0],
@@ -117,6 +122,10 @@ function getSharedChibiClips(): CachedClips {
       [0, 0.44, 0],
       [0, 0.48, 0],
       [0, 0.44, 0],
+    ]),
+    qTrack('Hips', [0, 0.8], [
+      [0, 0, 0],
+      [0, 0, 0],
     ]),
     qTrack('Spine', [0, 0.4, 0.8], [
       [0.07, 0.05, 0],
@@ -180,6 +189,10 @@ function getSharedChibiClips(): CachedClips {
       [0, 0.52, 0],
       [0, 0.43, 0],
     ]),
+    qTrack('Hips', [0, 0.52], [
+      [0, 0, 0],
+      [0, 0, 0],
+    ]),
     qTrack('Spine', [0, 0.26, 0.52], [
       [0.18, 0.08, 0],
       [0.18, -0.08, 0],
@@ -235,6 +248,10 @@ function getSharedChibiClips(): CachedClips {
       [0, 0.54, 0],
       [0, 0.46, 0],
     ]),
+    qTrack('Hips', [0, 0.7], [
+      [0, 0, 0],
+      [0, 0, 0],
+    ]),
     qTrack('Spine', [0, 0.35, 0.7], [
       [0.08, 0, 0],
       [0.12, 0, 0],
@@ -279,6 +296,10 @@ function getSharedChibiClips(): CachedClips {
       [0, 0.255, 0],
       [0, 0.24, 0],
     ]),
+    qTrack('Hips', [0, 2.2], [
+      [0, 0, 0],
+      [0, 0, 0],
+    ]),
     qTrack('Spine', [0, 1.1, 2.2], [
       [-0.04, 0, 0],
       [-0.015, 0, 0],
@@ -321,11 +342,64 @@ function getSharedChibiClips(): CachedClips {
     ]),
   ]);
 
+  // Peaceful horizontal reclining sleep pose with gentle rhythmic breathing
+  const sleep = new THREE.AnimationClip('sleep', 2.8, [
+    vTrack('Hips', [0, 1.4, 2.8], [
+      [0, 0.24, 0.28],
+      [0, 0.268, 0.28],
+      [0, 0.24, 0.28],
+    ]),
+    qTrack('Hips', [0, 2.8], [
+      [-Math.PI / 2, 0, 0],
+      [-Math.PI / 2, 0, 0],
+    ]),
+    qTrack('Spine', [0, 1.4, 2.8], [
+      [0.03, 0, 0],
+      [-0.025, 0, 0],
+      [0.03, 0, 0],
+    ]),
+    qTrack('Head', [0, 1.4, 2.8], [
+      [0.07, 0.04, 0.04],
+      [0.05, -0.03, -0.02],
+      [0.07, 0.04, 0.04],
+    ]),
+    qTrack('LeftArm', [0, 1.4, 2.8], [
+      [0.05, 0, 0.14],
+      [0.08, 0, 0.17],
+      [0.05, 0, 0.14],
+    ]),
+    qTrack('RightArm', [0, 1.4, 2.8], [
+      [0.05, 0, -0.14],
+      [0.08, 0, -0.17],
+      [0.05, 0, -0.14],
+    ]),
+    qTrack('LeftThigh', [0, 2.8], [
+      [-0.06, 0.04, 0.04],
+      [-0.06, 0.04, 0.04],
+    ]),
+    qTrack('LeftShin', [0, 2.8], [
+      [0.08, 0, 0],
+      [0.08, 0, 0],
+    ]),
+    qTrack('RightThigh', [0, 2.8], [
+      [-0.06, -0.04, -0.04],
+      [-0.06, -0.04, -0.04],
+    ]),
+    qTrack('RightShin', [0, 2.8], [
+      [0.08, 0, 0],
+      [0.08, 0, 0],
+    ]),
+  ]);
+
   const wave = new THREE.AnimationClip('wave', 1.2, [
     vTrack('Hips', [0, 0.6, 1.2], [
       [0, 0.44, 0],
       [0, 0.47, 0],
       [0, 0.44, 0],
+    ]),
+    qTrack('Hips', [0, 1.2], [
+      [0, 0, 0],
+      [0, 0, 0],
     ]),
     qTrack('Head', [0, 0.3, 0.9, 1.2], [
       [0, 0, 0],
@@ -370,6 +444,10 @@ function getSharedChibiClips(): CachedClips {
       [0, 0.45, 0],
       [0, 0.44, 0],
     ]),
+    qTrack('Hips', [0, 1.0], [
+      [0, 0, 0],
+      [0, 0, 0],
+    ]),
     qTrack('RightArm', [0, 0.35, 0.65, 1.0], [
       [-0.6, 0, -0.3],
       [-2.35, 0, -0.25],
@@ -411,6 +489,10 @@ function getSharedChibiClips(): CachedClips {
       [0, 0.42, 0],
       [0, 0.52, 0],
       [0, 0.44, 0],
+    ]),
+    qTrack('Hips', [0, 1.2], [
+      [0, 0, 0],
+      [0, 0, 0],
     ]),
     qTrack('Spine', [0, 0.3, 0.6, 0.9, 1.2], [
       [0, 0, 0.16],
@@ -470,7 +552,7 @@ function getSharedChibiClips(): CachedClips {
     ]),
   ]);
 
-  sharedClips = { idle, walk, run, jump, sit, wave, highfive, dance };
+  sharedClips = { idle, walk, run, jump, sit, sleep, wave, highfive, dance };
   return sharedClips;
 }
 
@@ -628,6 +710,7 @@ export class CharacterRig {
       run: this.mixer.clipAction(clips.run),
       jump: this.mixer.clipAction(clips.jump),
       sit: this.mixer.clipAction(clips.sit),
+      sleep: this.mixer.clipAction(clips.sleep),
       wave: this.mixer.clipAction(clips.wave),
       highfive: this.mixer.clipAction(clips.highfive),
       dance: this.mixer.clipAction(clips.dance),
@@ -683,7 +766,18 @@ export class CharacterRig {
     nextAction.play();
     prevAction.crossFadeTo(nextAction, 0.16, true);
     this.currentAnim = nextAnim;
-    this.shadowPlane.visible = nextAnim !== 'sit';
+    this.shadowPlane.visible = nextAnim !== 'sit' && nextAnim !== 'sleep';
+    this.syncOverlayHeights();
+  }
+
+  private syncOverlayHeights(): void {
+    const sleeping = this.currentAnim === 'sleep';
+    if (this.nameSprite) {
+      this.nameSprite.position.y = sleeping ? 1.42 : 1.98;
+    }
+    if (this.chatSprite) {
+      this.chatSprite.position.y = sleeping ? 1.98 : 2.62;
+    }
   }
 
   /**
@@ -712,34 +806,46 @@ export class CharacterRig {
       return;
     }
 
+    const canvasW = 360;
+    const canvasH = 68;
     const canvas = document.createElement('canvas');
-    canvas.width = 320;
-    canvas.height = 68;
+    canvas.width = canvasW;
+    canvas.height = canvasH;
     const ctx = canvas.getContext('2d')!;
-    ctx.clearRect(0, 0, 320, 68);
+    ctx.clearRect(0, 0, canvasW, canvasH);
 
-    const displayText = isHost ? `★ ${cleaned}` : cleaned;
-    ctx.font = '600 26px "Plus Jakarta Sans", sans-serif';
-    const textW = Math.min(286, ctx.measureText(displayText).width + 34);
-    const x = (320 - textW) / 2;
+    const displayName = isHost ? `★ ${cleaned}` : cleaned;
 
-    ctx.fillStyle = 'rgba(18, 15, 34, 0.82)';
+    ctx.font = '700 25px "Plus Jakarta Sans", sans-serif';
+    const nameMeasure = ctx.measureText(displayName).width;
+
+    const boxW = Math.min(336, Math.max(126, nameMeasure + 36));
+    const boxH = 44;
+    const x = (canvasW - boxW) / 2;
+    const y = (canvasH - boxH) / 2;
+
+    ctx.fillStyle = 'rgba(18, 15, 34, 0.84)';
     ctx.beginPath();
-    ctx.roundRect(x, 12, textW, 44, 14);
+    ctx.roundRect(x, y, boxW, boxH, 14);
     ctx.fill();
 
     ctx.strokeStyle = isHost ? 'rgba(247, 198, 95, 0.85)' : 'rgba(255, 255, 255, 0.28)';
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    ctx.fillStyle = isHost ? '#fde68a' : '#f8f5ef';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(displayText, 160, 35, 260);
+    ctx.font = '700 25px "Plus Jakarta Sans", sans-serif';
+    ctx.fillStyle = isHost ? '#fde68a' : '#f8f5ef';
+    ctx.fillText(displayName, canvasW / 2, canvasH / 2 + 1, boxW - 22);
 
     if (this.nameTex) this.nameTex.dispose();
     this.nameTex = new THREE.CanvasTexture(canvas);
     this.nameTex.colorSpace = THREE.SRGBColorSpace;
+
+    const spriteW = 1.72;
+    const spriteH = 0.34;
+    const spriteY = this.currentAnim === 'sleep' ? 1.42 : 1.98;
 
     if (!this.nameSprite) {
       const mat = new THREE.SpriteMaterial({
@@ -748,11 +854,13 @@ export class CharacterRig {
         depthWrite: false,
       });
       this.nameSprite = new THREE.Sprite(mat);
-      this.nameSprite.scale.set(1.75, 0.37, 1);
-      this.nameSprite.position.set(0, 1.98, 0);
+      this.nameSprite.scale.set(spriteW, spriteH, 1);
+      this.nameSprite.position.set(0, spriteY, 0);
       this.group.add(this.nameSprite);
     } else {
       this.nameSprite.visible = true;
+      this.nameSprite.scale.set(spriteW, spriteH, 1);
+      this.nameSprite.position.set(0, spriteY, 0);
       (this.nameSprite.material as THREE.SpriteMaterial).map = this.nameTex;
       (this.nameSprite.material as THREE.SpriteMaterial).needsUpdate = true;
     }
@@ -791,6 +899,7 @@ export class CharacterRig {
     this.chatTex = new THREE.CanvasTexture(canvas);
     this.chatTex.colorSpace = THREE.SRGBColorSpace;
 
+    const chatY = this.currentAnim === 'sleep' ? 1.98 : 2.62;
     if (!this.chatSprite) {
       const mat = new THREE.SpriteMaterial({
         map: this.chatTex,
@@ -799,9 +908,10 @@ export class CharacterRig {
       });
       this.chatSprite = new THREE.Sprite(mat);
       this.chatSprite.scale.set(2.4, 0.6, 1);
-      this.chatSprite.position.set(0, 2.48, 0);
+      this.chatSprite.position.set(0, chatY, 0);
       this.group.add(this.chatSprite);
     } else {
+      this.chatSprite.position.set(0, chatY, 0);
       (this.chatSprite.material as THREE.SpriteMaterial).map = this.chatTex;
       (this.chatSprite.material as THREE.SpriteMaterial).needsUpdate = true;
       this.chatSprite.visible = true;

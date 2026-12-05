@@ -23,21 +23,24 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error('Application ErrorBoundary caught:', error, info);
+    if (import.meta.env.DEV) {
+      console.error('Application ErrorBoundary caught:', error, info);
+    }
   }
 
   render(): ReactNode {
     if (this.state.hasError) {
-      let friendly = this.state.message;
-      try {
-        const parsed = JSON.parse(this.state.message) as { error?: string; path?: string };
-        if (parsed.error) {
-          friendly = parsed.path
-            ? `Database error on ${parsed.path}: ${parsed.error}`
-            : parsed.error;
+      let friendly = 'An unexpected error occurred. Please reload to continue.';
+      if (import.meta.env.DEV && this.state.message) {
+        friendly = this.state.message;
+        try {
+          const parsed = JSON.parse(this.state.message) as { error?: string };
+          if (parsed.error) {
+            friendly = parsed.error;
+          }
+        } catch {
+          // Plain error message
         }
-      } catch {
-        // Plain error message
       }
 
       return (

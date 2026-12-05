@@ -181,6 +181,56 @@ export function resolveCapsuleCollisions(
   return { x: px, z: pz, vx: rvx, vz: rvz, collided };
 }
 
+/**
+ * Computes the highest walkable support surface beneath the player's capsule:
+ * combines terrain/pier/house elevation with the tops of jumpable low obstacles
+ * (small stones, campfire log) so characters can jump cleanly OVER or ONTO them
+ * without clipping or getting snapped sideways.
+ */
+export function getSupportHeightAt(
+  x: number,
+  z: number,
+  currentY: number,
+  ignoredColliderId: string | null = null,
+): number {
+  let supportY = getGroundHeightAt(x, z);
+  const footRadius = PLAYER_CAPSULE_RADIUS * 0.78;
+  const landingTolerance = 0.16;
+
+  for (const cyl of WORLD_CYLINDER_COLLIDERS) {
+    if (cyl.category !== 'jumpable') continue;
+    if (ignoredColliderId && cyl.id === ignoredColliderId) continue;
+    if (currentY < cyl.maxY - landingTolerance) continue;
+
+    const dx = x - cyl.x;
+    const dz = z - cyl.z;
+    const maxDist = cyl.radius + footRadius;
+    if (dx * dx + dz * dz <= maxDist * maxDist) {
+      if (cyl.maxY > supportY) {
+        supportY = cyl.maxY;
+      }
+    }
+  }
+
+  for (const box of WORLD_COLLIDERS) {
+    if (box.category !== 'jumpable') continue;
+    if (ignoredColliderId && box.id === ignoredColliderId) continue;
+    if (currentY < box.maxY - landingTolerance) continue;
+
+    const closestX = Math.max(box.minX, Math.min(x, box.maxX));
+    const closestZ = Math.max(box.minZ, Math.min(z, box.maxZ));
+    const dx = x - closestX;
+    const dz = z - closestZ;
+    if (dx * dx + dz * dz <= footRadius * footRadius) {
+      if (box.maxY > supportY) {
+        supportY = box.maxY;
+      }
+    }
+  }
+
+  return supportY;
+}
+
 export class PlayerController {
   position = new THREE.Vector3(0, 0, 3.5);
   rotationY = Math.PI;
@@ -216,7 +266,7 @@ export class PlayerController {
    */
   teleportSafe(target: SeatTransform): void {
     const resolved = resolveCapsuleCollisions(target.x, target.y, target.z);
-    const groundY = getGroundHeightAt(resolved.x, resolved.z);
+    const groundY = getSupportHeightAt(resolved.x, resolved.z, target.y);
     this.position.set(resolved.x, Math.max(groundY, target.y), resolved.z);
     this.rotationY = target.rotY;
     this.velocityX = 0;
@@ -259,6 +309,7 @@ export class PlayerController {
     lockedSeatPos: SeatTransform | null,
     onFootstep: (running: boolean) => void,
     onJump: () => void,
+    lockedAnim: 'sit' | 'sleep' = 'sit',
   ): void {
     const dt = Math.min(0.05, delta);
     const now = performance.now();
@@ -271,7 +322,7 @@ export class PlayerController {
       this.upperEmote = 'wave';
     }
 
-    // Locked seat / ride state: anchor smoothly & stop normal walking/gravity
+    // Locked seat / bed / ride state: anchor smoothly & stop normal walking/gravity
     if (lockedSeatPos) {
       this.position.set(lockedSeatPos.x, lockedSeatPos.y, lockedSeatPos.z);
       this.rotationY = lockedSeatPos.rotY;
@@ -282,7 +333,7 @@ export class PlayerController {
       this.lastGroundedAt = now;
       this.jumpBufferedUntil = 0;
       this.emoteOverride = null;
-      this.anim = 'sit';
+      this.anim = lockedAnim;
       return;
     }
 
@@ -297,7 +348,8 @@ export class PlayerController {
 
     let targetVx = 0;
     let targetVz = 0;
-    const isRunning = input.sprint || inputLen > 0.88;
+    // Joystick outer deflection (> 0.78) transitions smoothly into running without a separate Run button
+    const isRunning = input.sprint || inputLen > 0.78;
 
     if (hasInput) {
       this.emoteOverride = null;
@@ -327,6 +379,22 @@ export class PlayerController {
     this.velocityX += (targetVx - this.velocityX) * blend;
     this.velocityZ += (targetVz - this.velocityZ) * blend;
 
+    // Trigger jump BEFORE horizontal sweep so jumping right in front of a small stone lifts cleanly
+    const canJump = this.grounded || now - this.lastGroundedAt <= COYOTE_TIME_MS;
+    if (this.jumpBufferedUntil > now && canJump) {
+      this.velocityY = JUMP_VELOCITY;
+      this.grounded = false;
+      this.lastGroundedAt = 0;
+      this.jumpBufferedUntil = 0;
+      this.emoteOverride = null;
+      onJump();
+    }
+
+    // Integrate vertical velocity first so rising jumps clear low stones smoothly
+    const prevY = this.position.y;
+    this.velocityY += GRAVITY * dt;
+    this.position.y += this.velocityY * dt;
+
     // Sub-stepped capsule horizontal sweep + push-out depenetration (zero tunneling, zero stuck)
     const totalDx = this.velocityX * dt;
     const totalDz = this.velocityZ * dt;
@@ -353,28 +421,28 @@ export class PlayerController {
     this.position.x = curX;
     this.position.z = curZ;
 
-    // Jump & gravity (with coyote time + jump buffer so run+jump never misses)
-    const canJump = this.grounded || now - this.lastGroundedAt <= COYOTE_TIME_MS;
-    if (this.jumpBufferedUntil > now && canJump) {
-      this.velocityY = JUMP_VELOCITY;
-      this.grounded = false;
-      this.lastGroundedAt = 0;
-      this.jumpBufferedUntil = 0;
-      this.emoteOverride = null;
-      onJump();
-    }
-
-    this.velocityY += GRAVITY * dt;
-    this.position.y += this.velocityY * dt;
-
-    const groundY = getGroundHeightAt(this.position.x, this.position.z);
-    if (this.position.y <= groundY) {
-      this.position.y = groundY;
+    // Ground & jumpable-surface support detection (allows landing cleanly atop small stones!)
+    const supportY = getSupportHeightAt(
+      this.position.x,
+      this.position.z,
+      Math.max(prevY, this.position.y),
+    );
+    if (this.position.y <= supportY && this.velocityY <= 0) {
+      this.position.y = supportY;
       this.velocityY = 0;
       this.grounded = true;
       this.lastGroundedAt = now;
-    } else if (this.position.y > groundY + 0.08) {
+    } else if (this.position.y > supportY + 0.08) {
       this.grounded = false;
+    }
+
+    // Safety floor clamp so player can never fall beneath terrain
+    const minFloorY = getGroundHeightAt(this.position.x, this.position.z);
+    if (this.position.y < minFloorY) {
+      this.position.y = minFloorY;
+      this.velocityY = 0;
+      this.grounded = true;
+      this.lastGroundedAt = now;
     }
 
     // Smoothly rotate character toward movement direction

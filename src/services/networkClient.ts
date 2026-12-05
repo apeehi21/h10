@@ -6,6 +6,7 @@ import {
   type ClientMessage,
   type FacialExpression,
   type PlayerNetworkState,
+  type RoomMusicState,
   type RoomSnapshot,
   type SeatTransform,
   type ServerMessage,
@@ -41,16 +42,120 @@ export interface NetworkCallbacks {
     newHostId?: string;
   }) => void;
   onWorldEvent: (event: SharedWorldEvent) => void;
-  onChatMessage: (message: ChatMessage) => void;
+  onChatMessage: (payload: { message: ChatMessage; chatHistory: ChatMessage[] }) => void;
+  onMusicState: (music: RoomMusicState, serverTime: number) => void;
   onRoomClosed: (reason: string) => void;
   onError: (code: string, message: string) => void;
   onConnectionChange: (state: 'connecting' | 'connected' | 'reconnecting' | 'disconnected') => void;
   onLatency: (ms: number) => void;
 }
 
-export async function createPrivateRoom(): Promise<CreateRoomResponse> {
-  const res = await fetch('/api/rooms', { method: 'POST' });
-  const data = (await res.json()) as Partial<CreateRoomResponse> & { error?: string };
+function isLocalhostHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1';
+}
+
+function getApiBaseUrl(): string {
+  const configured = (import.meta.env.VITE_MULTIPLAYER_URL as string | undefined)?.trim();
+  if (!configured || configured === '/') {
+    return '';
+  }
+  try {
+    const parsed = new URL(configured);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    // Enforce HTTPS for non-localhost endpoints when served over HTTPS (e.g., Vercel production)
+    const isSecurePage = typeof window !== 'undefined' && window.location.protocol === 'https:';
+    if (isSecurePage && parsed.protocol === 'http:' && !isLocalhostHost(parsed.hostname)) {
+      parsed.protocol = 'https:';
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (
+      typeof window !== 'undefined' &&
+      parsed.origin === window.location.origin &&
+      cleanPath === ''
+    ) {
+      return '';
+    }
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return '';
+  }
+}
+
+export function getWebSocketUrl(): string {
+  const isSecurePage = typeof window !== 'undefined' && window.location.protocol === 'https:';
+  const configuredWs = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
+  if (configuredWs) {
+    try {
+      const parsedWs = new URL(configuredWs);
+      if (parsedWs.protocol === 'ws:' || parsedWs.protocol === 'wss:') {
+        if (isSecurePage && parsedWs.protocol === 'ws:' && !isLocalhostHost(parsedWs.hostname)) {
+          parsedWs.protocol = 'wss:';
+        }
+        return parsedWs.toString();
+      }
+    } catch {
+      // Ignore invalid/placeholder WS URL and fall back cleanly
+    }
+  }
+
+  const configuredHttp = getApiBaseUrl();
+  if (configuredHttp) {
+    try {
+      const parsed = new URL(configuredHttp);
+      const wsProtocol = parsed.protocol === 'https:' || isSecurePage ? 'wss:' : 'ws:';
+      const basePath = parsed.pathname.replace(/\/+$/, '');
+      return `${wsProtocol}//${parsed.host}${basePath}/ws`;
+    } catch {
+      // fall through to same-origin
+    }
+  }
+
+  const protocol = isSecurePage ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/ws`;
+}
+
+async function parseJsonApiResponse<T>(res: Response, endpoint: string): Promise<T> {
+  const contentType = res.headers.get('content-type') ?? '';
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+
+  if (trimmed.length === 0) {
+    throw new Error(`Multiplayer server returned an empty response (${res.status}) for ${endpoint}.`);
+  }
+
+  if (contentType.includes('application/json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.parse(trimmed) as T;
+    } catch {
+      throw new Error(`Multiplayer server returned malformed JSON (${res.status}) for ${endpoint}.`);
+    }
+  }
+
+  throw new Error(
+    `Multiplayer backend is unreachable at ${endpoint} (received HTML, HTTP ${res.status}). On Vercel, configure VITE_MULTIPLAYER_URL and VITE_WS_URL to point to your live persistent Node.js WebSocket server.`,
+  );
+}
+
+export async function createPrivateRoom(signal?: AbortSignal): Promise<CreateRoomResponse> {
+  const apiBase = getApiBaseUrl();
+  const endpoint = `${apiBase}/api/rooms`;
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    credentials: apiBase ? 'omit' : 'same-origin',
+    body: JSON.stringify({}),
+    signal,
+  });
+  const data = await parseJsonApiResponse<Partial<CreateRoomResponse> & { error?: string }>(
+    res,
+    endpoint,
+  );
   if (!res.ok || !data.roomCode) {
     throw new Error(data.error ?? 'Could not create private room.');
   }
@@ -60,10 +165,40 @@ export async function createPrivateRoom(): Promise<CreateRoomResponse> {
   };
 }
 
-export async function validateRoomCode(code: string): Promise<ValidateRoomResponse> {
-  const cleaned = code.replace(/\D/g, '').slice(0, 6);
-  const res = await fetch(`/api/rooms/${encodeURIComponent(cleaned)}/validate`);
-  return (await res.json()) as ValidateRoomResponse;
+export async function validateRoomCode(
+  code: string,
+  signal?: AbortSignal,
+): Promise<ValidateRoomResponse> {
+  const apiBase = getApiBaseUrl();
+  const cleanedCode = code.replace(/\D/g, '').slice(0, 6);
+  const endpoint = `${apiBase}/api/rooms/${encodeURIComponent(cleanedCode)}/validate`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    credentials: apiBase ? 'omit' : 'same-origin',
+    body: JSON.stringify({}),
+    signal,
+  });
+  return await parseJsonApiResponse<ValidateRoomResponse>(res, endpoint);
+}
+
+function getOrCreateTabClientId(): string {
+  const key = 'olw_tab_client_id_v1';
+  try {
+    const existing = window.sessionStorage.getItem(key);
+    if (existing && existing.length >= 8) return existing;
+    const bytes = new Uint8Array(12);
+    window.crypto.getRandomValues(bytes);
+    const created =
+      'c_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    window.sessionStorage.setItem(key, created);
+    return created;
+  } catch {
+    return `c_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
+  }
 }
 
 export class NetworkClient {
@@ -72,41 +207,62 @@ export class NetworkClient {
   private roomCode: string | null = null;
   private playerName = '';
   private characterType: CharacterType = 'male';
+  private clientId = getOrCreateTabClientId();
   private reconnectToken: string | undefined; // Held strictly in memory
   private intentionalDisconnect = false;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private attemptSeq = 0;
 
   constructor(callbacks: NetworkCallbacks) {
     this.callbacks = callbacks;
   }
 
   connect(roomCode: string, name: string, characterType: CharacterType): void {
-    this.disconnect();
+    // Advance attempt sequence before tearing down prior socket so stale events are ignored
+    this.attemptSeq += 1;
+    const currentAttempt = this.attemptSeq;
+
+    this.teardownSocket(false);
+
     this.intentionalDisconnect = false;
     this.roomCode = roomCode;
     this.playerName = name;
     this.characterType = characterType;
     this.reconnectToken = undefined;
     this.reconnectAttempts = 0;
-    this.openSocket(false);
+
+    this.openSocket(false, currentAttempt);
   }
 
-  disconnect(): void {
+  leaveRoom(): void {
+    this.attemptSeq += 1;
     this.intentionalDisconnect = true;
     this.clearTimers();
+
     if (this.ws) {
+      const socket = this.ws;
+      this.ws = null;
       try {
-        this.ws.close(1000, 'Player left room');
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'leave_room' } satisfies ClientMessage));
+        }
+        socket.close(1000, 'Player left room');
       } catch {
         // ignore
       }
-      this.ws = null;
     }
+
     this.roomCode = null;
     this.reconnectToken = undefined;
     this.callbacks.onConnectionChange('disconnected');
+  }
+
+  disconnect(): void {
+    this.attemptSeq += 1;
+    this.teardownSocket(true);
   }
 
   sendMove(
@@ -140,6 +296,8 @@ export class NetworkClient {
     action:
       | 'sit'
       | 'stand'
+      | 'sleep'
+      | 'wake'
       | 'ride'
       | 'leave_ride'
       | 'order_coffee'
@@ -152,25 +310,75 @@ export class NetworkClient {
     this.send({ type: 'interact', objectId, action, seatPos, standPos });
   }
 
+  sendPlayerInteractState(
+    targetPlayerId: string | null,
+    mode: 'none' | 'targeted' | 'chatting',
+  ): void {
+    this.send({ type: 'player_interact_state', targetPlayerId, mode });
+  }
+
   sendChat(text: string): void {
     this.send({ type: 'chat', text });
+  }
+
+  sendMusicControl(
+    action: 'select' | 'play' | 'pause' | 'next' | 'prev',
+    trackIndex?: number,
+  ): void {
+    this.send({ type: 'music_control', action, trackIndex });
   }
 
   sendCloseRoom(): void {
     this.send({ type: 'close_room' });
   }
 
-  private openSocket(isReconnect: boolean): void {
-    if (!this.roomCode) return;
+  private teardownSocket(notifyDisconnected: boolean): void {
+    this.intentionalDisconnect = true;
+    this.clearTimers();
+    if (this.ws) {
+      const socket = this.ws;
+      this.ws = null;
+      try {
+        socket.close(1000, 'Connection reset');
+      } catch {
+        // ignore
+      }
+    }
+    this.roomCode = null;
+    this.reconnectToken = undefined;
+    if (notifyDisconnected) {
+      this.callbacks.onConnectionChange('disconnected');
+    }
+  }
+
+  private openSocket(isReconnect: boolean, attemptId: number): void {
+    if (!this.roomCode || attemptId !== this.attemptSeq) return;
     this.callbacks.onConnectionChange(isReconnect ? 'reconnecting' : 'connecting');
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    if (this.connectTimeoutTimer) {
+      clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
+    }
+
+    const wsUrl = getWebSocketUrl();
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
 
+    // Prevent stuck Create/Join screens if initial handshake hangs
+    if (!isReconnect) {
+      this.connectTimeoutTimer = setTimeout(() => {
+        if (this.ws === ws && attemptId === this.attemptSeq && !this.reconnectToken) {
+          this.teardownSocket(true);
+          this.callbacks.onError(
+            'DISCONNECTED',
+            'Connection timed out while joining the room. Please try again.',
+          );
+        }
+      }, 10_000);
+    }
+
     ws.addEventListener('open', () => {
-      if (this.ws !== ws || !this.roomCode) return;
+      if (this.ws !== ws || attemptId !== this.attemptSeq || !this.roomCode) return;
       this.reconnectAttempts = 0;
       this.send({
         type: 'join_room',
@@ -179,13 +387,14 @@ export class NetworkClient {
         characterType: this.characterType,
         appearance: getCanonicalAppearance(this.characterType),
         reconnectToken: this.reconnectToken,
+        clientId: this.clientId,
       });
 
       this.startPingLoop();
     });
 
     ws.addEventListener('message', (event) => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws || attemptId !== this.attemptSeq) return;
       let msg: ServerMessage;
       try {
         msg = JSON.parse(String(event.data)) as ServerMessage;
@@ -195,6 +404,10 @@ export class NetworkClient {
 
       switch (msg.type) {
         case 'joined':
+          if (this.connectTimeoutTimer) {
+            clearTimeout(this.connectTimeoutTimer);
+            this.connectTimeoutTimer = null;
+          }
           this.reconnectToken = msg.reconnectToken;
           this.callbacks.onConnectionChange('connected');
           this.callbacks.onJoined({
@@ -216,7 +429,13 @@ export class NetworkClient {
           this.callbacks.onWorldEvent(msg.event);
           break;
         case 'chat_message':
-          this.callbacks.onChatMessage(msg.message);
+          this.callbacks.onChatMessage({
+            message: msg.message,
+            chatHistory: msg.chatHistory,
+          });
+          break;
+        case 'music_state':
+          this.callbacks.onMusicState(msg.music, msg.serverTime);
           break;
         case 'room_closed':
           this.intentionalDisconnect = true;
@@ -246,7 +465,7 @@ export class NetworkClient {
     });
 
     ws.addEventListener('close', () => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws || attemptId !== this.attemptSeq) return;
       this.ws = null;
       this.clearTimers();
 
@@ -260,8 +479,8 @@ export class NetworkClient {
         const delayMs = Math.min(4000, 600 * this.reconnectAttempts);
         this.callbacks.onConnectionChange('reconnecting');
         this.reconnectTimer = setTimeout(() => {
-          if (!this.intentionalDisconnect && this.roomCode) {
-            this.openSocket(true);
+          if (!this.intentionalDisconnect && this.roomCode && attemptId === this.attemptSeq) {
+            this.openSocket(true, attemptId);
           }
         }, delayMs);
       } else {
@@ -271,7 +490,7 @@ export class NetworkClient {
     });
 
     ws.addEventListener('error', () => {
-      // Close event handles reconnect
+      // Close event handles reconnect cleanly
     });
   }
 
@@ -286,6 +505,10 @@ export class NetworkClient {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.connectTimeoutTimer) {
+      clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
     }
     if (this.pingTimer) {
       clearInterval(this.pingTimer);

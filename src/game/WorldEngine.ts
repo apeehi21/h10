@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  DEFAULT_INTERACT_RADIUS,
   SERVER_TICK_MS,
   type AnimationState,
   type CharacterAppearance,
@@ -15,8 +16,10 @@ import {
 import {
   LOCATION_LABELS,
   type GameSettings,
+  type GraphicsQuality,
   type HudSnapshot,
   type LocationId,
+  type NearbyPlayerInfo,
 } from '../types/game.ts';
 import { AudioManager } from './AudioManager.ts';
 import { CameraController } from './CameraController.ts';
@@ -29,6 +32,8 @@ import { WorldBuilder } from './WorldBuilder.ts';
 import {
   detectLocation,
   getFerrisCabinWorldPosition,
+  getGroundHeightAt,
+  hasClearLineOfSight,
 } from './WorldData.ts';
 
 interface RemoteAvatar {
@@ -53,6 +58,8 @@ export interface WorldEngineCallbacks {
     action:
       | 'sit'
       | 'stand'
+      | 'sleep'
+      | 'wake'
       | 'ride'
       | 'leave_ride'
       | 'order_coffee'
@@ -84,8 +91,11 @@ export class WorldEngine {
   private callbacks: WorldEngineCallbacks;
 
   private isSoftwareGl: boolean;
+  private graphicsQuality: GraphicsQuality = 'high';
   private mode: 'menu' | 'world' = 'menu';
   private localPlayerId: string | null = null;
+  private localPublicId: string | null = null;
+  private localIsHost = false;
   private localRig: CharacterRig | null = null;
   private menuPreviewRig: CharacterRig | null = null;
   private menuPreviewWaveUntil = 0;
@@ -101,13 +111,19 @@ export class WorldEngine {
 
   private keys = new Set<string>();
   private joystickVec = { x: 0, y: 0 };
-  private mobileSprint = false;
   private jumpQueued = false;
 
-  // Multi-touch safe pointer tracking: tracks ONLY the dedicated camera drag pointer ID
+  // Configurable proximity interaction radius & subtle ground ring indicator
+  private interactionRadius = DEFAULT_INTERACT_RADIUS;
+  private showInteractionRing = true;
+  private interactionRingMesh: THREE.Mesh;
+  private interactionRingMat: THREE.MeshBasicMaterial;
+  private hasPlayerInRange = false;
+
+  // Multi-touch safe pointer tracking for 1-finger camera drag & 2-finger pinch zoom
+  private activeCameraPointers = new Map<number, { x: number; y: number; isTouch: boolean }>();
   private activeCameraPointerId: number | null = null;
-  private lastPointerX = 0;
-  private lastPointerY = 0;
+  private lastPinchDistance: number | null = null;
 
   private clock = new THREE.Clock();
   private running = false;
@@ -116,6 +132,7 @@ export class WorldEngine {
   private lastNetEmitAt = 0;
   private lastHudPushAt = 0;
   private resizeObserver: ResizeObserver;
+  private resizeTimers: number[] = [];
   private contextLost = false;
 
   constructor(
@@ -141,11 +158,11 @@ export class WorldEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.12;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
-    );
+    this.graphicsQuality = initialSettings.graphicsQuality;
+    this.renderer.setPixelRatio(this.getTargetPixelRatio());
     this.renderer.setSize(width, height);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl && initialSettings.graphicsQuality === 'high';
+    this.renderer.shadowMap.enabled =
+      !this.isSoftwareGl && initialSettings.graphicsQuality !== 'low';
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     const canvas = this.renderer.domElement;
@@ -175,16 +192,38 @@ export class WorldEngine {
     this.menuPreviewRig.group.rotation.y = -0.26;
     this.scene.add(this.menuPreviewRig.group);
 
+    // Subtle ground ring showing the local player's proximity interaction radius
+    const ringGeo = new THREE.RingGeometry(0.965, 1.0, 56);
+    ringGeo.rotateX(-Math.PI / 2);
+    this.interactionRingMat = new THREE.MeshBasicMaterial({
+      color: '#fcd34d',
+      transparent: true,
+      opacity: 0.22,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.interactionRingMesh = new THREE.Mesh(ringGeo, this.interactionRingMat);
+    this.interactionRingMesh.visible = false;
+    this.interactionRingMesh.renderOrder = 2;
+    this.scene.add(this.interactionRingMesh);
+
     this.applySettings(initialSettings);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
 
-    // Event listeners (multi-touch isolated pointer tracking + blur key cleanup)
+    // Event listeners (multi-touch isolated pointer tracking + orientation/viewport resize)
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onWindowBlur);
+    window.addEventListener('resize', this.onViewportResize);
+    window.addEventListener('orientationchange', this.onOrientationChange);
+    window.visualViewport?.addEventListener('resize', this.onViewportResize);
+    window.screen?.orientation?.addEventListener?.('change', this.onOrientationChange);
     canvas.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
@@ -204,9 +243,36 @@ export class WorldEngine {
   applySettings(settings: GameSettings): void {
     this.audio.updateSettings(settings);
     this.camCtrl.sensitivity = settings.cameraSensitivity;
-    this.world.setGraphicsQuality(settings.graphicsQuality === 'high', this.isSoftwareGl);
+    this.graphicsQuality = settings.graphicsQuality;
+
+    const targetFar =
+      settings.graphicsQuality === 'low'
+        ? 180
+        : settings.graphicsQuality === 'medium'
+          ? 230
+          : 280;
+    if (this.camera.far !== targetFar) {
+      this.camera.far = targetFar;
+      this.camera.updateProjectionMatrix();
+    }
+
+    this.renderer.setPixelRatio(this.getTargetPixelRatio());
+    this.world.setGraphicsQuality(settings.graphicsQuality, this.isSoftwareGl);
     this.renderer.shadowMap.enabled =
-      !this.isSoftwareGl && settings.graphicsQuality === 'high';
+      !this.isSoftwareGl && settings.graphicsQuality !== 'low';
+    this.renderer.shadowMap.needsUpdate = true;
+
+    this.interactionRadius = settings.interactionRadius;
+    this.showInteractionRing = settings.showInteractionRing;
+    this.interactionRingMesh.scale.setScalar(this.interactionRadius);
+  }
+
+  private getTargetPixelRatio(): number {
+    if (this.isSoftwareGl) return 1;
+    const dpr = window.devicePixelRatio || 1;
+    if (this.graphicsQuality === 'low') return Math.min(dpr, 1.0);
+    if (this.graphicsQuality === 'medium') return Math.min(dpr, 1.5);
+    return Math.min(dpr, 2.0);
   }
 
   updateMenuPreview(
@@ -224,20 +290,24 @@ export class WorldEngine {
     }
     if (this.localRig) {
       this.localRig.applyAppearance(appearance, appearance.expression);
-      this.localRig.setNameTag(name, false);
+      this.localRig.setNameTag(name, this.localIsHost);
     }
   }
 
   enterWorld(localPlayerId: string, snapshot: RoomSnapshot): void {
     this.mode = 'world';
     this.localPlayerId = localPlayerId;
+    const meInitial = snapshot.players.find((p) => p.id === localPlayerId);
+    this.localPublicId = meInitial?.publicId ?? null;
+    this.localIsHost = Boolean(meInitial?.isHost);
     this.sittingAt = null;
     this.optimisticSeatGraceUntil = 0;
     this.activeRide = null;
     this.holdingItem = null;
     this.isPhotoMode = false;
-    this.mobileSprint = false;
+    this.activeCameraPointers.clear();
     this.activeCameraPointerId = null;
+    this.lastPinchDistance = null;
 
     if (this.menuPreviewRig) {
       this.menuPreviewRig.group.visible = false;
@@ -258,13 +328,18 @@ export class WorldEngine {
   exitToMenu(profile: { name: string; appearance: CharacterAppearance }): void {
     this.mode = 'menu';
     this.localPlayerId = null;
+    this.localPublicId = null;
+    this.localIsHost = false;
     this.sittingAt = null;
     this.optimisticSeatGraceUntil = 0;
     this.activeRide = null;
     this.holdingItem = null;
     this.isPhotoMode = false;
-    this.mobileSprint = false;
+    this.activeCameraPointers.clear();
     this.activeCameraPointerId = null;
+    this.lastPinchDistance = null;
+    this.hasPlayerInRange = false;
+    this.interactionRingMesh.visible = false;
     this.keys.clear();
     this.camCtrl.clearCinematic();
     this.clearAvatars();
@@ -296,11 +371,14 @@ export class WorldEngine {
 
     const seenIds = new Set<string>();
     const now = performance.now();
+    let rosterConnectivityChanged = false;
 
     for (const p of snapshot.players) {
       seenIds.add(p.id);
 
       if (p.id === this.localPlayerId) {
+        this.localPublicId = p.publicId;
+        this.localIsHost = p.isHost;
         if (!this.localRig) {
           this.localRig = new CharacterRig(
             p.name,
@@ -352,9 +430,10 @@ export class WorldEngine {
         continue;
       }
 
-      // Remote player avatar with smooth client-side interpolation + upper-body wave sync
+      // Remote player avatar strictly bound by server player ID with smooth interpolation
       let remote = this.remoteAvatars.get(p.id);
       if (!remote) {
+        rosterConnectivityChanged = true;
         const rig = new CharacterRig(
           p.name,
           p.appearance,
@@ -372,6 +451,9 @@ export class WorldEngine {
         };
         this.remoteAvatars.set(p.id, remote);
       } else {
+        if (remote.state.connected !== p.connected) {
+          rosterConnectivityChanged = true;
+        }
         remote.state = p;
         remote.targetPos.set(p.x, p.y, p.z);
         remote.targetRotY = p.rotY;
@@ -391,10 +473,15 @@ export class WorldEngine {
     // Remove players who permanently left
     for (const [id, remote] of this.remoteAvatars.entries()) {
       if (!seenIds.has(id)) {
+        rosterConnectivityChanged = true;
         this.scene.remove(remote.rig.group);
         remote.rig.dispose();
         this.remoteAvatars.delete(id);
       }
+    }
+
+    if (rosterConnectivityChanged && !isInitial) {
+      this.pushHudSnapshot(true);
     }
   }
 
@@ -454,14 +541,14 @@ export class WorldEngine {
     this.joystickVec.y = y;
   }
 
-  setSprint(active: boolean): void {
-    this.mobileSprint = active;
-  }
-
-  rotateCameraBy(dx: number, dy: number): void {
+  rotateCameraBy(dx: number, dy: number, isTouch = false): void {
     this.camCtrl.clearCinematic();
     this.isPhotoMode = false;
-    this.camCtrl.rotate(dx, dy);
+    const shortSide = Math.min(
+      Math.max(1, this.container.clientWidth),
+      Math.max(1, this.container.clientHeight),
+    );
+    this.camCtrl.rotate(dx, dy, shortSide, isTouch);
   }
 
   triggerJump(): void {
@@ -505,23 +592,29 @@ export class WorldEngine {
 
     this.audio.playInteract();
 
-    if (nearest.action === 'sit') {
+    if (nearest.action === 'sit' || nearest.action === 'sleep') {
       const def = this.interactions.getObject(nearest.id);
       if (def?.seatPos) {
-        // Optimistic immediate seating aligned cleanly to seatAnchor
+        const isSleep = nearest.action === 'sleep';
+        // Optimistic immediate seating / sleeping aligned cleanly to seatAnchor
         this.sittingAt = nearest.id;
         this.optimisticSeatGraceUntil = performance.now() + 650;
         this.playerCtrl.position.set(def.seatPos.x, def.seatPos.y, def.seatPos.z);
         this.playerCtrl.rotationY = def.seatPos.rotY;
-        this.playerCtrl.anim = 'sit';
+        this.playerCtrl.anim = isSleep ? 'sleep' : 'sit';
         this.applySeatCinematic(nearest.id);
-        this.callbacks.onRequestInteract(nearest.id, 'sit', def.seatPos, def.standPos);
+        this.callbacks.onRequestInteract(
+          nearest.id,
+          isSleep ? 'sleep' : 'sit',
+          def.seatPos,
+          def.standPos,
+        );
         this.pushHudSnapshot(true);
         return;
       }
     }
 
-    if (nearest.action === 'stand') {
+    if (nearest.action === 'stand' || nearest.action === 'wake') {
       const def = this.interactions.getObject(nearest.id);
       this.sittingAt = null;
       this.optimisticSeatGraceUntil = performance.now() + 650;
@@ -529,7 +622,12 @@ export class WorldEngine {
       if (def?.standPos) {
         this.playerCtrl.teleportSafe(def.standPos);
       }
-      this.callbacks.onRequestInteract(nearest.id, 'stand', undefined, def?.standPos);
+      this.callbacks.onRequestInteract(
+        nearest.id,
+        nearest.action,
+        undefined,
+        def?.standPos,
+      );
       this.pushHudSnapshot(true);
       return;
     }
@@ -571,10 +669,16 @@ export class WorldEngine {
     this.running = false;
     cancelAnimationFrame(this.rafId);
     clearTimeout(this.swTimerId);
+    for (const t of this.resizeTimers) window.clearTimeout(t);
+    this.resizeTimers = [];
 
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onWindowBlur);
+    window.removeEventListener('resize', this.onViewportResize);
+    window.removeEventListener('orientationchange', this.onOrientationChange);
+    window.visualViewport?.removeEventListener('resize', this.onViewportResize);
+    window.screen?.orientation?.removeEventListener?.('change', this.onOrientationChange);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
     window.removeEventListener('pointercancel', this.onPointerUp);
@@ -591,6 +695,9 @@ export class WorldEngine {
       this.menuPreviewRig.dispose();
       this.menuPreviewRig = null;
     }
+    this.scene.remove(this.interactionRingMesh);
+    this.interactionRingMesh.geometry.dispose();
+    this.interactionRingMat.dispose();
     this.textures.dispose();
     this.audio.dispose();
     this.renderer.dispose();
@@ -634,13 +741,13 @@ export class WorldEngine {
         this.menuPreviewRig.group.rotation.y = -0.24 + Math.sin(elapsed * 0.8) * 0.14;
         this.menuPreviewRig.update(delta);
       }
-      const isMobile = this.container.clientWidth < 768;
+      const isPortrait = this.container.clientHeight > this.container.clientWidth;
       this.camCtrl.updateMenuPreviewCamera(
         this.camera,
         MENU_PREVIEW_POS,
         elapsed,
         delta,
-        isMobile,
+        isPortrait,
       );
     } else {
       this.updateGameplay(delta);
@@ -660,8 +767,9 @@ export class WorldEngine {
   };
 
   private updateGameplay(delta: number): void {
-    // 1. Compute locked seat or Ferris wheel cabin position if seated/riding
+    // 1. Compute locked seat, bed, or Ferris wheel cabin position if seated/sleeping/riding
     let lockedSeatPos: SeatTransform | null = null;
+    let lockedAnim: 'sit' | 'sleep' = 'sit';
     if (this.activeRide) {
       const cabinPos = getFerrisCabinWorldPosition(0, this.world.wheelAngle);
       lockedSeatPos = { x: cabinPos.x, y: cabinPos.y + 0.15, z: cabinPos.z, rotY: 0 };
@@ -673,6 +781,7 @@ export class WorldEngine {
       const def = this.interactions.getObject(this.sittingAt);
       if (def?.seatPos) {
         lockedSeatPos = def.seatPos;
+        lockedAnim = def.action === 'sleep' ? 'sleep' : 'sit';
       }
     }
 
@@ -687,12 +796,12 @@ export class WorldEngine {
     const input: MovementInputState = {
       forward: THREE.MathUtils.clamp(kbForward + this.joystickVec.y, -1, 1),
       right: THREE.MathUtils.clamp(kbRight + this.joystickVec.x, -1, 1),
-      sprint: this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.mobileSprint,
+      sprint: this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
       jumpRequested: this.jumpQueued,
     };
     this.jumpQueued = false;
 
-    // 3. Update local capsule character controller & rig (no aggressive auto-stand; use explicit Stand Up / E / Space)
+    // 3. Update local capsule character controller & rig (use explicit Stand Up / Wake Up / E / Space)
     this.playerCtrl.update(
       delta,
       input,
@@ -700,6 +809,7 @@ export class WorldEngine {
       lockedSeatPos,
       (running) => this.audio.playFootstep(running),
       () => this.audio.playJump(),
+      lockedAnim,
     );
 
     if (this.localRig) {
@@ -708,6 +818,30 @@ export class WorldEngine {
       this.localRig.setAnimation(this.playerCtrl.anim);
       this.localRig.setUpperEmote(this.playerCtrl.upperEmote);
       this.localRig.update(delta);
+    }
+
+    // Update subtle proximity interaction radius ring around local player
+    const ringVisible =
+      this.mode === 'world' &&
+      this.showInteractionRing &&
+      !this.isPhotoMode &&
+      !this.activeRide;
+    this.interactionRingMesh.visible = ringVisible;
+    if (ringVisible) {
+      const groundY = getGroundHeightAt(this.playerCtrl.position.x, this.playerCtrl.position.z);
+      this.interactionRingMesh.position.set(
+        this.playerCtrl.position.x,
+        groundY + 0.035,
+        this.playerCtrl.position.z,
+      );
+      this.interactionRingMesh.scale.setScalar(this.interactionRadius);
+      const targetOpacity = this.hasPlayerInRange ? 0.44 : 0.18;
+      this.interactionRingMat.opacity = THREE.MathUtils.damp(
+        this.interactionRingMat.opacity,
+        targetOpacity,
+        8,
+        delta,
+      );
     }
 
     // 4. Interpolate remote players smoothly (snap cleanly to seat when sitting)
@@ -749,7 +883,7 @@ export class WorldEngine {
       );
     }
 
-    // 7. Throttled HUD updates (location & nearest interaction)
+    // 7. Throttled HUD updates (location, nearest object, and nearby players in interaction radius)
     if (now - this.lastHudPushAt >= 110) {
       this.pushHudSnapshot(false);
     }
@@ -759,7 +893,11 @@ export class WorldEngine {
     if (!force && this.mode !== 'world') return;
     this.lastHudPushAt = performance.now();
 
-    const loc = detectLocation(this.playerCtrl.position.x, this.playerCtrl.position.z);
+    const px = this.playerCtrl.position.x;
+    const py = this.playerCtrl.position.y;
+    const pz = this.playerCtrl.position.z;
+
+    const loc = detectLocation(px, pz);
     if (loc !== this.currentLocation) {
       this.currentLocation = loc;
       this.audio.setLocation(loc);
@@ -767,8 +905,8 @@ export class WorldEngine {
 
     const nearby = this.localPlayerId
       ? this.interactions.findNearest(
-          this.playerCtrl.position.x,
-          this.playerCtrl.position.z,
+          px,
+          pz,
           this.localPlayerId,
           this.sittingAt,
           this.activeRide,
@@ -776,16 +914,51 @@ export class WorldEngine {
         )
       : null;
 
+    // Detect connected remote players within medium interaction radius & clear line of sight
+    const nearbyPlayers: NearbyPlayerInfo[] = [];
+    const maxDistSq = this.interactionRadius * this.interactionRadius;
+    for (const remote of this.remoteAvatars.values()) {
+      if (!remote.state.connected) continue;
+      const rx = remote.rig.group.position.x;
+      const rz = remote.rig.group.position.z;
+      const dx = rx - px;
+      const dz = rz - pz;
+      const distSq = dx * dx + dz * dz;
+      if (distSq <= maxDistSq && hasClearLineOfSight(px, pz, rx, rz)) {
+        nearbyPlayers.push({
+          id: remote.state.id,
+          publicId: remote.state.publicId,
+          name: remote.state.name,
+          characterType: remote.state.characterType,
+          distance: Number(Math.sqrt(distSq).toFixed(2)),
+          primaryColor: remote.state.appearance.primaryColor,
+          interactingWith: remote.state.interactingWith ?? null,
+        });
+      }
+    }
+    nearbyPlayers.sort((a, b) => a.distance - b.distance);
+    this.hasPlayerInRange = nearbyPlayers.length > 0;
+
+    const activeSeatDef = this.sittingAt ? this.interactions.getObject(this.sittingAt) : undefined;
+    const isSleeping = Boolean(this.sittingAt && activeSeatDef?.action === 'sleep');
+
     this.callbacks.onHudUpdate({
       locationId: loc,
       locationName: LOCATION_LABELS[loc],
       nearbyInteraction: nearby,
-      isSitting: Boolean(this.sittingAt),
+      nearbyPlayers,
+      isSitting: Boolean(this.sittingAt) && !isSleeping,
+      isSleeping,
       activeSeatId: this.sittingAt,
       isRiding: Boolean(this.activeRide),
       isPhotoMode: this.isPhotoMode,
       isWaving: this.playerCtrl.isWaving(),
       holdingItem: this.holdingItem,
+      localPos: {
+        x: Number(px.toFixed(1)),
+        y: Number(py.toFixed(1)),
+        z: Number(pz.toFixed(1)),
+      },
     });
   }
 
@@ -835,31 +1008,65 @@ export class WorldEngine {
 
   private onWindowBlur = (): void => {
     this.keys.clear();
+    this.activeCameraPointers.clear();
     this.activeCameraPointerId = null;
+    this.lastPinchDistance = null;
   };
 
   private onPointerDown = (e: PointerEvent): void => {
     if (this.mode !== 'world') return;
-    // Ignore secondary pointers if camera is already actively dragged by another finger
-    if (this.activeCameraPointerId !== null) return;
+    // Ignore non-primary mouse buttons (e.g., right-click context menu)
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
     this.audio.unlock();
-    this.activeCameraPointerId = e.pointerId;
-    this.lastPointerX = e.clientX;
-    this.lastPointerY = e.clientY;
+    const isTouch = e.pointerType === 'touch';
+
+    if (this.activeCameraPointers.size < 2) {
+      this.activeCameraPointers.set(e.pointerId, { x: e.clientX, y: e.clientY, isTouch });
+    }
+
+    if (this.activeCameraPointers.size === 1) {
+      this.activeCameraPointerId = e.pointerId;
+      this.lastPinchDistance = null;
+    } else if (this.activeCameraPointers.size === 2) {
+      const pts = Array.from(this.activeCameraPointers.values());
+      this.lastPinchDistance = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    }
   };
 
   private onPointerMove = (e: PointerEvent): void => {
-    if (this.mode !== 'world' || e.pointerId !== this.activeCameraPointerId) return;
-    const dx = e.clientX - this.lastPointerX;
-    const dy = e.clientY - this.lastPointerY;
-    this.lastPointerX = e.clientX;
-    this.lastPointerY = e.clientY;
-    this.rotateCameraBy(dx, dy);
+    if (this.mode !== 'world') return;
+    const prev = this.activeCameraPointers.get(e.pointerId);
+    if (!prev) return;
+
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    prev.x = e.clientX;
+    prev.y = e.clientY;
+
+    if (this.activeCameraPointers.size >= 2) {
+      const pts = Array.from(this.activeCameraPointers.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      if (this.lastPinchDistance !== null) {
+        this.camCtrl.zoomByPinch(dist - this.lastPinchDistance);
+      }
+      this.lastPinchDistance = dist;
+      return;
+    }
+
+    if (e.pointerId === this.activeCameraPointerId) {
+      this.rotateCameraBy(dx, dy, prev.isTouch);
+    }
   };
 
   private onPointerUp = (e: PointerEvent): void => {
+    this.activeCameraPointers.delete(e.pointerId);
+    if (this.activeCameraPointers.size < 2) {
+      this.lastPinchDistance = null;
+    }
     if (e.pointerId === this.activeCameraPointerId) {
-      this.activeCameraPointerId = null;
+      const remaining = this.activeCameraPointers.keys().next();
+      this.activeCameraPointerId = remaining.done ? null : remaining.value;
     }
   };
 
@@ -869,11 +1076,29 @@ export class WorldEngine {
     this.camCtrl.zoom(e.deltaY);
   };
 
+  private onViewportResize = (): void => {
+    this.handleResize();
+  };
+
+  private onOrientationChange = (): void => {
+    this.activeCameraPointers.clear();
+    this.activeCameraPointerId = null;
+    this.lastPinchDistance = null;
+    this.handleResize();
+    for (const delay of [120, 320]) {
+      const id = window.setTimeout(() => {
+        if (this.running) this.handleResize();
+      }, delay);
+      this.resizeTimers.push(id);
+    }
+  };
+
   private handleResize(): void {
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(this.getTargetPixelRatio());
     this.renderer.setSize(w, h);
   }
 

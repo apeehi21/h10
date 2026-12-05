@@ -36,11 +36,12 @@ export class InteractionManager {
 
     if (sittingAt) {
       const def = this.objects.get(sittingAt);
+      const isSleeping = def?.action === 'sleep';
       return {
         id: sittingAt,
-        label: 'Stand Up',
+        label: isSleeping ? 'Wake Up' : 'Stand Up',
         sublabel: def?.sublabel,
-        action: 'stand',
+        action: isSleeping ? 'wake' : 'stand',
         location: def?.location ?? 'courtyard',
         occupiedByOther: false,
       };

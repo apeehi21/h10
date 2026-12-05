@@ -17,24 +17,58 @@ export class CameraController {
   distance = 7.4;
   sensitivity = 1.0;
 
+  private targetYaw = 0;
+  private targetPitch = 0.34;
+  private targetDistance = 7.4;
+
   private currentPos = new THREE.Vector3(0.4, 2.2, 2.2);
   private currentLook = new THREE.Vector3(-0.75, 1.05, -2.5);
   private cinematic: CinematicTarget | null = null;
 
-  rotate(deltaX: number, deltaY: number): void {
-    const scale = 0.0055 * this.sensitivity;
-    this.yaw -= deltaX * scale;
-    this.pitch = THREE.MathUtils.clamp(this.pitch + deltaY * scale, 0.08, 1.18);
+  rotate(deltaX: number, deltaY: number, viewportShortSide = 720, isTouch = false): void {
+    // Clamp sudden pointer spikes (e.g., tab switch or touch resume) so camera never whips
+    const clampedX = THREE.MathUtils.clamp(deltaX, -120, 120);
+    const clampedY = THREE.MathUtils.clamp(deltaY, -120, 120);
+
+    // Normalize drag sensitivity relative to viewport size so mobile & desktop feel equally balanced
+    const refSize = Math.max(320, Math.min(1200, viewportShortSide));
+    const baseRadiansPerPx = (isTouch ? 3.2 : 2.55) / refSize;
+    const clampedSens = THREE.MathUtils.clamp(this.sensitivity, 0.4, 2.0);
+    const scale = baseRadiansPerPx * clampedSens;
+
+    this.targetYaw -= clampedX * scale;
+    this.targetPitch = THREE.MathUtils.clamp(
+      this.targetPitch + clampedY * scale * 0.85,
+      0.1,
+      1.15,
+    );
   }
 
   zoom(delta: number): void {
-    this.distance = THREE.MathUtils.clamp(this.distance + delta * 0.006, 3.6, 14.5);
+    const clamped = THREE.MathUtils.clamp(delta, -180, 180);
+    this.targetDistance = THREE.MathUtils.clamp(
+      this.targetDistance + clamped * 0.0055,
+      3.8,
+      14.0,
+    );
+  }
+
+  zoomByPinch(deltaPinchPx: number): void {
+    const clamped = THREE.MathUtils.clamp(deltaPinchPx, -80, 80);
+    this.targetDistance = THREE.MathUtils.clamp(
+      this.targetDistance - clamped * 0.025,
+      3.8,
+      14.0,
+    );
   }
 
   resetView(behindRotY: number): void {
     this.yaw = behindRotY + Math.PI;
+    this.targetYaw = this.yaw;
     this.pitch = 0.34;
+    this.targetPitch = 0.34;
     this.distance = 7.4;
+    this.targetDistance = 7.4;
     this.cinematic = null;
   }
 
@@ -52,21 +86,21 @@ export class CameraController {
 
   /**
    * Frames the live 3D preview character beside the minimal starting screen controls
-   * (positioned cleanly in the right viewport space on desktop, and centered upper frame on mobile).
+   * (positioned cleanly in the right viewport space on desktop and mobile landscape,
+   * and centered upper frame on narrow portrait screens).
    */
   updateMenuPreviewCamera(
     camera: THREE.PerspectiveCamera,
     previewPos: THREE.Vector3,
     elapsed: number,
     delta: number,
-    isMobile: boolean,
+    isPortrait: boolean,
   ): void {
     const dt = Math.min(0.05, delta);
     const swayX = Math.sin(elapsed * 0.45) * 0.16;
     const swayY = Math.sin(elapsed * 0.7) * 0.05;
 
-    if (isMobile) {
-      // Frame character in the upper half of portrait viewport above the bottom menu panel
+    if (isPortrait) {
       _desiredPos.set(previewPos.x + swayX, previewPos.y + 1.48 + swayY, previewPos.z + 3.85);
       _desiredLook.set(previewPos.x, previewPos.y + 0.58, previewPos.z);
     } else {
@@ -88,6 +122,11 @@ export class CameraController {
     delta: number,
   ): void {
     const dt = Math.min(0.05, delta);
+
+    // Smooth frame-rate independent angular & zoom damping
+    this.yaw = THREE.MathUtils.damp(this.yaw, this.targetYaw, 18, dt);
+    this.pitch = THREE.MathUtils.damp(this.pitch, this.targetPitch, 18, dt);
+    this.distance = THREE.MathUtils.damp(this.distance, this.targetDistance, 14, dt);
 
     if (this.cinematic && this.cinematic.until > 0 && performance.now() > this.cinematic.until) {
       this.cinematic = null;
@@ -111,8 +150,8 @@ export class CameraController {
       this.resolveCameraCollision(_desiredLook, _desiredPos);
     }
 
-    const posAlpha = 1 - Math.exp(-9.0 * dt);
-    const lookAlpha = 1 - Math.exp(-12.0 * dt);
+    const posAlpha = 1 - Math.exp(-12.5 * dt);
+    const lookAlpha = 1 - Math.exp(-15.0 * dt);
     this.currentPos.lerp(_desiredPos, posAlpha);
     this.currentLook.lerp(_desiredLook, lookAlpha);
 

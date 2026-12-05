@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   getCanonicalAppearance,
+  MAX_ROOM_CHAT_MESSAGES,
   sanitizePlayerName,
   validateNickname,
   type CharacterType,
 } from '../shared/protocol.ts';
 import { GameHUD } from './components/GameHUD.tsx';
 import { MainMenu } from './components/MainMenu.tsx';
+import { MobileOrientationGuard } from './components/MobileOrientationGuard.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
 import { WorldEngine } from './game/WorldEngine.ts';
 import {
@@ -16,16 +18,8 @@ import {
   signOutFirebase,
 } from './services/firebase.ts';
 import {
-  appendFirestoreChatMessage,
-  closeFirestoreRoom,
-  createFirestoreRoom,
-  joinFirestoreRoom,
-  leaveFirestoreRoom,
   loadFirestoreProfile,
-  logFirestoreWorldMoment,
   saveFirestoreProfile,
-  subscribeFirestoreRoomMessages,
-  updateFirestoreGazeboLights,
 } from './services/firebaseBackend.ts';
 import {
   createPrivateRoom,
@@ -37,12 +31,15 @@ import {
   loadSettings,
   saveLocalProfile,
   saveSettings,
+  type SaveSettingsResult,
 } from './services/profileService.ts';
 import {
   LOCATION_LABELS,
+  MUSIC_TRACK_SLOTS,
   type AppScreen,
   type GameSettings,
   type HudSnapshot,
+  type MusicPlayerState,
   type PlayerProfile,
   type RoomSessionInfo,
   type WorldNotice,
@@ -52,19 +49,29 @@ const INITIAL_HUD: HudSnapshot = {
   locationId: 'courtyard',
   locationName: LOCATION_LABELS.courtyard,
   nearbyInteraction: null,
+  nearbyPlayers: [],
   isSitting: false,
+  isSleeping: false,
   activeSeatId: null,
   isRiding: false,
   isPhotoMode: false,
   isWaving: false,
   holdingItem: null,
+  localPos: { x: 0, y: 0, z: 3.5 },
 };
 
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<WorldEngine | null>(null);
   const netRef = useRef<NetworkClient | null>(null);
-  const msgUnsubRef = useRef<(() => void) | null>(null);
+
+  // Synchronous re-entrancy + generation lock preventing duplicate Create/Join room submissions,
+  // aborted-request races, and stale state after navigating Back.
+  const roomActionInFlightRef = useRef(false);
+  const roomOpIdRef = useRef(0);
+  const roomAbortRef = useRef<AbortController | null>(null);
+  const pushedWorldHistoryRef = useRef(false);
+  const ignoringPopstateRef = useRef(false);
 
   const [screen, setScreen] = useState<AppScreen>('menu');
   const [profile, setProfile] = useState<PlayerProfile>(() => loadLocalProfile());
@@ -75,43 +82,119 @@ export default function App() {
   const [authBusy, setAuthBusy] = useState(false);
 
   const [busy, setBusy] = useState(false);
+  const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [menuError, setMenuError] = useState<string | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
-  const [unreadChat, setUnreadChat] = useState(0);
   const [notices, setNotices] = useState<WorldNotice[]>([]);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [session, setSession] = useState<RoomSessionInfo | null>(null);
+  const [musicState, setMusicState] = useState<MusicPlayerState>(() => ({
+    currentTrackIndex: settings.selectedTrackIndex ?? 0,
+    isPlaying: false,
+    tracks: MUSIC_TRACK_SLOTS,
+    statusMessage: null,
+    autoplayBlocked: false,
+    updatedByName: null,
+  }));
 
-  const chatOpenRef = useRef(chatOpen);
-  chatOpenRef.current = chatOpen;
+  const screenRef = useRef<AppScreen>(screen);
+  screenRef.current = screen;
   const profileRef = useRef(profile);
   profileRef.current = profile;
-  const userRef = useRef<User | null>(firebaseUser);
-  userRef.current = firebaseUser;
   const sessionRef = useRef<RoomSessionInfo | null>(session);
   sessionRef.current = session;
-  const hudRef = useRef<HudSnapshot>(hud);
-  hudRef.current = hud;
+  const selectedPlayerIdRef = useRef<string | null>(selectedPlayerId);
+  selectedPlayerIdRef.current = selectedPlayerId;
+  const chatOpenRef = useRef(chatOpen);
+  chatOpenRef.current = chatOpen;
 
   const pushNotice = useCallback((text: string, tone: WorldNotice['tone'] = 'info') => {
     const id = `n_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setNotices((prev) => [...prev.slice(-3), { id, text, tone }]);
     window.setTimeout(() => {
       setNotices((prev) => prev.filter((item) => item.id !== id));
-    }, 3600);
+    }, 4000);
   }, []);
 
-  const stopFirestoreListeners = useCallback(() => {
-    if (msgUnsubRef.current) {
-      msgUnsubRef.current();
-      msgUnsubRef.current = null;
+  // Automatically clear proximity target (and contextual chat) if targeted player moves out of range
+  // or disconnects / leaves the active room session.
+  useEffect(() => {
+    if (screen !== 'world' || !selectedPlayerId) return;
+    const stillInRange = hud.nearbyPlayers.some((p) => p.id === selectedPlayerId);
+    const activePlayer = session?.players.find((p) => p.id === selectedPlayerId);
+    const isConnectedSession = Boolean(activePlayer && activePlayer.connected);
+    if (!stillInRange || !isConnectedSession) {
+      setSelectedPlayerId(null);
+      setChatOpen(false);
+      netRef.current?.sendPlayerInteractState(null, 'none');
     }
-  }, []);
+  }, [screen, selectedPlayerId, hud.nearbyPlayers, session?.players]);
 
-  // Listen to Firebase Auth state and sync persistent Firestore profile
+  const resetToMenuState = useCallback(
+    (options?: {
+      errorMessage?: string | null;
+      leaveNetwork?: boolean;
+      popHistory?: boolean;
+    }) => {
+      roomOpIdRef.current += 1;
+      if (roomAbortRef.current) {
+        roomAbortRef.current.abort();
+        roomAbortRef.current = null;
+      }
+      roomActionInFlightRef.current = false;
+
+      if (options?.leaveNetwork) {
+        netRef.current?.leaveRoom();
+      }
+      engineRef.current?.audio.resetRoomMusicOnLeave();
+      engineRef.current?.exitToMenu(profileRef.current);
+
+      setScreen('menu');
+      setSession(null);
+      setSelectedPlayerId(null);
+      setChatOpen(false);
+      setSettingsOpen(false);
+      setBusy(false);
+      setBusyLabel(null);
+      setHud(INITIAL_HUD);
+      if (options?.errorMessage !== undefined) {
+        setMenuError(options.errorMessage);
+      }
+
+      if (options?.popHistory && pushedWorldHistoryRef.current) {
+        pushedWorldHistoryRef.current = false;
+        if (window.history.state?.olwScreen === 'world') {
+          ignoringPopstateRef.current = true;
+          window.history.back();
+        }
+      }
+    },
+    [],
+  );
+
+  // Consistent browser / Android Back navigation: pressing Back while in-world or connecting
+  // leaves the room cleanly and resets all room state with zero stale transitions.
+  useEffect(() => {
+    const onPopState = () => {
+      if (ignoringPopstateRef.current) {
+        ignoringPopstateRef.current = false;
+        return;
+      }
+      if (screenRef.current === 'world' || roomActionInFlightRef.current) {
+        pushedWorldHistoryRef.current = false;
+        resetToMenuState({ errorMessage: null, leaveNetwork: true, popHistory: false });
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [resetToMenuState]);
+
+  // Listen to Firebase Auth state and sync persistent Firestore player profile ONLY
+  // (temporary rooms and room chat are never written to Firestore)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
@@ -141,7 +224,9 @@ export default function App() {
               await saveFirestoreProfile(user.uid, seeded);
             }
           } catch (err) {
-            console.error('Failed to sync Firebase profile:', err);
+            if (import.meta.env.DEV) {
+              console.error('Failed to sync Firebase profile:', err);
+            }
           }
         })();
       }
@@ -156,55 +241,84 @@ export default function App() {
 
     const net = new NetworkClient({
       onJoined: ({ playerId, snapshot, chatHistory }) => {
+        roomActionInFlightRef.current = false;
+        roomAbortRef.current = null;
         setBusy(false);
+        setBusyLabel(null);
         setMenuError(null);
-        setUnreadChat(0);
+        setSelectedPlayerId(null);
+        setChatOpen(false);
+
+        const me = snapshot.players.find((p) => p.id === playerId);
+        const localPublicId = me?.publicId ?? '';
+
+        const wasMenu = screenRef.current !== 'world';
         setScreen('world');
         setSession({
           roomCode: snapshot.roomCode,
           playerId,
+          localPublicId,
           hostId: snapshot.hostId,
           maxPlayers: snapshot.maxPlayers,
           players: snapshot.players,
-          chatMessages: chatHistory,
+          chatMessages: chatHistory.slice(-MAX_ROOM_CHAT_MESSAGES),
           connectionState: 'connected',
           latencyMs: null,
         });
-        engineRef.current?.enterWorld(playerId, snapshot);
-        pushNotice(`World code: ${snapshot.roomCode} (tap top bar to copy)`, 'warm');
 
-        // Attach Firestore room chat subscription when signed in with a verified Firebase account
-        stopFirestoreListeners();
-        const activeUser = userRef.current;
-        if (activeUser && activeUser.emailVerified) {
-          msgUnsubRef.current = subscribeFirestoreRoomMessages(
-            snapshot.roomCode,
-            (persistedMessages) => {
-              if (persistedMessages.length === 0) return;
-              setSession((prev) =>
-                prev && prev.roomCode === snapshot.roomCode
-                  ? { ...prev, chatMessages: persistedMessages }
-                  : prev,
-              );
-            },
+        // Push exactly one history state per room entry so Back returns cleanly to menu
+        if (wasMenu && !pushedWorldHistoryRef.current) {
+          try {
+            window.history.pushState(
+              { olwScreen: 'world', roomCode: snapshot.roomCode },
+              '',
+            );
+            pushedWorldHistoryRef.current = true;
+          } catch {
+            // ignore in sandboxed iframes if history push is restricted
+          }
+        }
+
+        engineRef.current?.enterWorld(playerId, snapshot);
+        if (snapshot.music && engineRef.current) {
+          setMusicState(
+            engineRef.current.audio.applyRoomMusicState(snapshot.music, snapshot.serverTime),
           );
         }
+        pushNotice(`Joined Room ${snapshot.roomCode}`, 'warm');
       },
       onState: (snapshot) => {
         engineRef.current?.syncRoomSnapshot(snapshot, false);
         setSession((prev) => {
           if (!prev) return prev;
+          const me = snapshot.players.find((p) => p.id === prev.playerId);
           return {
             ...prev,
+            localPublicId: me?.publicId ?? prev.localPublicId,
             hostId: snapshot.hostId,
             players: snapshot.players,
           };
         });
       },
       onPlayerJoined: (player) => {
+        setSession((prev) => {
+          if (!prev) return prev;
+          const exists = prev.players.some((p) => p.id === player.id);
+          const nextPlayers = exists
+            ? prev.players.map((p) => (p.id === player.id ? player : p))
+            : [...prev.players, player];
+          return { ...prev, players: nextPlayers };
+        });
         pushNotice(`${player.name} entered the world`, 'warm');
       },
-      onPlayerLeft: ({ playerName, permanent }) => {
+      onPlayerLeft: ({ playerId, playerName, permanent }) => {
+        setSession((prev) => {
+          if (!prev) return prev;
+          const nextPlayers = permanent
+            ? prev.players.filter((p) => p.id !== playerId)
+            : prev.players.map((p) => (p.id === playerId ? { ...p, connected: false } : p));
+          return { ...prev, players: nextPlayers };
+        });
         pushNotice(
           permanent
             ? `${playerName} left the room`
@@ -221,54 +335,30 @@ export default function App() {
         } else if (event.kind === 'highfive_spark') {
           pushNotice(`${event.triggeredByName} shared a high-five!`, 'warm');
         }
-
-        // Persist shared world moments to Firestore when triggered by the local verified player
-        const activeUser = userRef.current;
-        const activeSession = sessionRef.current;
-        if (
-          activeUser?.emailVerified &&
-          activeSession &&
-          event.triggeredBy === activeSession.playerId
-        ) {
-          void logFirestoreWorldMoment(
-            activeSession.roomCode,
-            activeUser.uid,
-            profileRef.current.name,
-            event.kind,
-            hudRef.current.locationId,
-          ).catch(() => {});
-
-          if (event.kind === 'gazebo_lights' && typeof event.payload?.lightsOn === 'boolean') {
-            void updateFirestoreGazeboLights(
-              activeSession.roomCode,
-              event.payload.lightsOn,
-            ).catch(() => {});
-          }
-        }
       },
-      onChatMessage: (message) => {
+      onChatMessage: ({ message, chatHistory }) => {
         engineRef.current?.showPlayerChatBubble(message.playerId, message.text);
         setSession((prev) => {
           if (!prev) return prev;
-          const already = prev.chatMessages.some((m) => m.id === message.id);
-          if (already) return prev;
-          return { ...prev, chatMessages: [...prev.chatMessages.slice(-49), message] };
+          return {
+            ...prev,
+            chatMessages: chatHistory.slice(-MAX_ROOM_CHAT_MESSAGES),
+          };
         });
-        if (!chatOpenRef.current) {
-          setUnreadChat((c) => c + 1);
+      },
+      onMusicState: (music, serverTime) => {
+        if (engineRef.current) {
+          setMusicState(engineRef.current.audio.applyRoomMusicState(music, serverTime));
         }
       },
       onRoomClosed: (reason) => {
-        stopFirestoreListeners();
-        engineRef.current?.exitToMenu(profileRef.current);
-        setScreen('menu');
-        setSession(null);
-        setChatOpen(false);
-        setBusy(false);
-        setMenuError(reason);
+        resetToMenuState({ errorMessage: reason, leaveNetwork: false, popHistory: true });
       },
       onError: (code, message) => {
+        roomActionInFlightRef.current = false;
+        roomAbortRef.current = null;
         setBusy(false);
+        setBusyLabel(null);
         if (code === 'OBJECT_OCCUPIED') {
           engineRef.current?.rollbackOptimisticSeat();
           pushNotice(message, 'error');
@@ -281,11 +371,7 @@ export default function App() {
           code === 'INVALID_NICKNAME' ||
           code === 'DISCONNECTED'
         ) {
-          stopFirestoreListeners();
-          engineRef.current?.exitToMenu(profileRef.current);
-          setScreen('menu');
-          setSession(null);
-          setMenuError(message);
+          resetToMenuState({ errorMessage: message, leaveNetwork: false, popHistory: true });
         } else {
           pushNotice(message, 'error');
         }
@@ -313,10 +399,23 @@ export default function App() {
       },
     );
     engineRef.current = engine;
+    engine.audio.setOnMusicStateChange((nextMusicState) => {
+      setMusicState(nextMusicState);
+    });
+    setMusicState(engine.audio.getMusicPlayerState());
+
+    const handlePageHide = () => {
+      net.leaveRoom();
+    };
+    window.addEventListener('pagehide', handlePageHide);
 
     return () => {
-      stopFirestoreListeners();
-      net.disconnect();
+      window.removeEventListener('pagehide', handlePageHide);
+      if (roomAbortRef.current) {
+        roomAbortRef.current.abort();
+        roomAbortRef.current = null;
+      }
+      net.leaveRoom();
       engine.dispose();
       netRef.current = null;
       engineRef.current = null;
@@ -342,7 +441,6 @@ export default function App() {
   const handleSignOutGoogle = async () => {
     setAuthBusy(true);
     try {
-      stopFirestoreListeners();
       await signOutFirebase();
     } catch {
       // ignore
@@ -357,7 +455,9 @@ export default function App() {
     engineRef.current?.updateMenuPreview(next.name, next.appearance, playWavePreview);
     if (firebaseUser && firebaseUser.emailVerified) {
       void saveFirestoreProfile(firebaseUser.uid, next).catch((err) => {
-        console.error('Profile sync failed:', err);
+        if (import.meta.env.DEV) {
+          console.error('Profile sync failed:', err);
+        }
       });
     }
     if (screen === 'world') {
@@ -391,11 +491,109 @@ export default function App() {
     engineRef.current?.updateMenuPreview(sanitizePlayerName(rawName), next.appearance, false);
   };
 
-  const handleSettingsChange = (next: GameSettings) => {
+  const handleSettingsPreview = useCallback((draft: GameSettings) => {
+    engineRef.current?.applySettings(draft);
+    if (engineRef.current) {
+      setMusicState(engineRef.current.audio.getMusicPlayerState());
+    }
+  }, []);
+
+  const handleSaveSettingsAndClose = useCallback(
+    (draft: GameSettings): SaveSettingsResult => {
+      const result = saveSettings(draft);
+      if (!result.ok) {
+        return result;
+      }
+      setSettings(draft);
+      engineRef.current?.applySettings(draft);
+      if (engineRef.current) {
+        setMusicState(engineRef.current.audio.getMusicPlayerState());
+      }
+      setSettingsOpen(false);
+      pushNotice('Settings saved', 'info');
+      return result;
+    },
+    [pushNotice],
+  );
+
+  const handleCancelSettings = useCallback(() => {
+    engineRef.current?.applySettings(settings);
+    if (engineRef.current) {
+      setMusicState(engineRef.current.audio.getMusicPlayerState());
+    }
+    setSettingsOpen(false);
+  }, [settings]);
+
+  const handleToggleMute = useCallback(() => {
+    engineRef.current?.audio.unlock();
+    const next: GameSettings = { ...settings, muted: !settings.muted };
+    const result = saveSettings(next);
     setSettings(next);
-    saveSettings(next);
     engineRef.current?.applySettings(next);
-  };
+    if (!result.ok) {
+      pushNotice(result.error ?? 'Could not save audio preference.', 'error');
+    }
+  }, [settings, pushNotice]);
+
+  const handleSelectTrack = useCallback((index: number) => {
+    engineRef.current?.audio.unlock();
+    if (screenRef.current === 'world' && netRef.current) {
+      netRef.current.sendMusicControl('select', index);
+      return;
+    }
+    if (engineRef.current) {
+      setMusicState(engineRef.current.audio.selectTrack(index));
+    }
+  }, []);
+
+  const handlePrevTrack = useCallback(() => {
+    engineRef.current?.audio.unlock();
+    if (screenRef.current === 'world' && netRef.current) {
+      netRef.current.sendMusicControl('prev');
+      return;
+    }
+    if (engineRef.current) {
+      setMusicState(engineRef.current.audio.prevTrack());
+    }
+  }, []);
+
+  const handleNextTrack = useCallback(() => {
+    engineRef.current?.audio.unlock();
+    if (screenRef.current === 'world' && netRef.current) {
+      netRef.current.sendMusicControl('next');
+      return;
+    }
+    if (engineRef.current) {
+      setMusicState(engineRef.current.audio.nextTrack());
+    }
+  }, []);
+
+  const handleToggleMusicPlay = useCallback(() => {
+    engineRef.current?.audio.unlock();
+    const current = engineRef.current?.audio.getMusicPlayerState();
+    if (current?.autoplayBlocked && engineRef.current) {
+      setMusicState(engineRef.current.audio.resumeBlockedPlayback());
+      return;
+    }
+    if (screenRef.current === 'world' && netRef.current) {
+      netRef.current.sendMusicControl(current?.isPlaying ? 'pause' : 'play');
+      return;
+    }
+    if (engineRef.current) {
+      setMusicState(engineRef.current.audio.toggleMusicPlayback());
+    }
+  }, []);
+
+  const handleResumeBlockedMusic = useCallback(() => {
+    if (engineRef.current) {
+      setMusicState(engineRef.current.audio.resumeBlockedPlayback());
+    }
+  }, []);
+
+  const handleTestSound = useCallback(() => {
+    engineRef.current?.audio.unlock();
+    engineRef.current?.audio.playInteract();
+  }, []);
 
   const validateAndPersistBeforeEnter = (): string | null => {
     const check = validateNickname(profile.name);
@@ -418,99 +616,148 @@ export default function App() {
   };
 
   const handleCreateWorld = async () => {
+    // Synchronous guard stops rapid double-clicks / touch bounces or duplicate entries while in-world
+    if (roomActionInFlightRef.current || screenRef.current === 'world') return;
+
     engineRef.current?.audio.unlock();
     engineRef.current?.audio.playClick();
     const cleanName = validateAndPersistBeforeEnter();
     if (!cleanName) return;
 
+    roomActionInFlightRef.current = true;
+    const opId = ++roomOpIdRef.current;
+    if (roomAbortRef.current) roomAbortRef.current.abort();
+    const controller = new AbortController();
+    roomAbortRef.current = controller;
+
     setBusy(true);
+    setBusyLabel('Creating...');
     setMenuError(null);
+
     try {
-      const res = await createPrivateRoom();
-      if (firebaseUser && firebaseUser.emailVerified) {
-        await createFirestoreRoom(res.roomCode, firebaseUser.uid);
-      }
-      netRef.current?.connect(res.roomCode, cleanName, profile.characterType);
+      const res = await createPrivateRoom(controller.signal);
+      // Discard stale result if user navigated back or entered another room mid-request
+      if (opId !== roomOpIdRef.current || (screenRef.current as AppScreen) === 'world') return;
+      setBusyLabel('Entering...');
+      netRef.current?.connect(res.roomCode, cleanName, profileRef.current.characterType);
     } catch (err) {
+      if (opId !== roomOpIdRef.current) return;
+      roomActionInFlightRef.current = false;
+      roomAbortRef.current = null;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setBusy(false);
+        setBusyLabel(null);
+        return;
+      }
       setMenuError(err instanceof Error ? err.message : 'Unable to create world.');
       setBusy(false);
+      setBusyLabel(null);
     }
   };
 
   const handleJoinWorld = async (code: string) => {
+    if (roomActionInFlightRef.current || screenRef.current === 'world') return;
+
     engineRef.current?.audio.unlock();
     engineRef.current?.audio.playClick();
     const cleanName = validateAndPersistBeforeEnter();
     if (!cleanName) return;
 
+    roomActionInFlightRef.current = true;
+    const opId = ++roomOpIdRef.current;
+    if (roomAbortRef.current) roomAbortRef.current.abort();
+    const controller = new AbortController();
+    roomAbortRef.current = controller;
+
     setBusy(true);
+    setBusyLabel('Checking...');
     setMenuError(null);
+
     try {
-      const check = await validateRoomCode(code);
+      const check = await validateRoomCode(code, controller.signal);
+      if (opId !== roomOpIdRef.current || (screenRef.current as AppScreen) === 'world') return;
       if (!check.valid) {
+        roomActionInFlightRef.current = false;
+        roomAbortRef.current = null;
         setMenuError(check.message ?? 'Could not join that room.');
         setBusy(false);
+        setBusyLabel(null);
         return;
       }
-      if (firebaseUser && firebaseUser.emailVerified) {
-        const fsJoin = await joinFirestoreRoom(code, firebaseUser.uid);
-        if (!fsJoin.ok && fsJoin.reason && fsJoin.reason.includes('full')) {
-          setMenuError(fsJoin.reason);
-          setBusy(false);
-          return;
-        }
+      setBusyLabel('Joining...');
+      netRef.current?.connect(code, cleanName, profileRef.current.characterType);
+    } catch (err) {
+      if (opId !== roomOpIdRef.current) return;
+      roomActionInFlightRef.current = false;
+      roomAbortRef.current = null;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setBusy(false);
+        setBusyLabel(null);
+        return;
       }
-      netRef.current?.connect(code, cleanName, profile.characterType);
-    } catch {
       setMenuError('Unable to reach the multiplayer server.');
       setBusy(false);
+      setBusyLabel(null);
+    }
+  };
+
+  const handleSelectNearbyPlayer = (playerId: string | null) => {
+    if (playerId === null) {
+      setSelectedPlayerId(null);
+      setChatOpen(false);
+      netRef.current?.sendPlayerInteractState(null, 'none');
+      return;
+    }
+    // Verify player is strictly inside current interaction radius AND has a live connected session
+    const inRange = hud.nearbyPlayers.some((p) => p.id === playerId);
+    const activePlayer = sessionRef.current?.players.find((p) => p.id === playerId);
+    if (!inRange || !activePlayer || !activePlayer.connected) {
+      setSelectedPlayerId(null);
+      setChatOpen(false);
+      netRef.current?.sendPlayerInteractState(null, 'none');
+      return;
+    }
+    setSelectedPlayerId(playerId);
+    netRef.current?.sendPlayerInteractState(playerId, chatOpenRef.current ? 'chatting' : 'targeted');
+  };
+
+  const handleOpenProximityChat = () => {
+    const targetId = selectedPlayerIdRef.current;
+    if (!targetId) return;
+    const activePlayer = sessionRef.current?.players.find((p) => p.id === targetId);
+    const inRange = hud.nearbyPlayers.some((p) => p.id === targetId);
+    if (!activePlayer || !activePlayer.connected || !inRange) {
+      setSelectedPlayerId(null);
+      setChatOpen(false);
+      netRef.current?.sendPlayerInteractState(null, 'none');
+      return;
+    }
+    setChatOpen(true);
+    netRef.current?.sendPlayerInteractState(targetId, 'chatting');
+  };
+
+  const handleCloseChat = () => {
+    setChatOpen(false);
+    if (selectedPlayerIdRef.current) {
+      netRef.current?.sendPlayerInteractState(selectedPlayerIdRef.current, 'targeted');
+    } else {
+      netRef.current?.sendPlayerInteractState(null, 'none');
     }
   };
 
   const handleSendChat = (text: string) => {
+    if (!chatOpenRef.current || !selectedPlayerIdRef.current) return;
     netRef.current?.sendChat(text);
-    const activeUser = userRef.current;
-    const activeSession = sessionRef.current;
-    if (activeUser?.emailVerified && activeSession) {
-      void appendFirestoreChatMessage(
-        activeSession.roomCode,
-        activeUser.uid,
-        profileRef.current.name,
-        text,
-      ).catch(() => {});
-    }
   };
 
   const handleLeaveRoom = () => {
-    const activeUser = userRef.current;
-    const activeSession = sessionRef.current;
-    stopFirestoreListeners();
-    if (activeUser?.emailVerified && activeSession) {
-      void leaveFirestoreRoom(activeSession.roomCode, activeUser.uid).catch(() => {});
-    }
-    netRef.current?.disconnect();
-    engineRef.current?.exitToMenu(profile);
-    setScreen('menu');
-    setSession(null);
-    setChatOpen(false);
-    setHud(INITIAL_HUD);
+    resetToMenuState({ errorMessage: null, leaveNetwork: true, popHistory: true });
   };
 
   const handleCloseRoom = () => {
-    const activeUser = userRef.current;
     const activeSession = sessionRef.current;
-    if (activeUser?.emailVerified && activeSession) {
-      void closeFirestoreRoom(activeSession.roomCode).catch(() => {});
-    }
+    if (!activeSession) return;
     netRef.current?.sendCloseRoom();
-  };
-
-  const handleToggleChat = () => {
-    setChatOpen((open) => {
-      const next = !open;
-      if (next) setUnreadChat(0);
-      return next;
-    });
   };
 
   return (
@@ -525,6 +772,7 @@ export default function App() {
           authReady={authReady}
           authBusy={authBusy}
           busy={busy}
+          busyLabel={busyLabel}
           errorMessage={menuError}
           onClearError={() => setMenuError(null)}
           onSelectCharacter={handleSelectCharacter}
@@ -543,34 +791,48 @@ export default function App() {
           settings={settings}
           characterType={profile.characterType}
           notices={notices}
-          unreadChat={unreadChat}
+          selectedPlayerId={selectedPlayerId}
           chatOpen={chatOpen}
-          onToggleChat={handleToggleChat}
+          onSelectNearbyPlayer={handleSelectNearbyPlayer}
+          onOpenProximityChat={handleOpenProximityChat}
+          onCloseChat={handleCloseChat}
           onSendChat={handleSendChat}
           onJoystickMove={(x, y) => engineRef.current?.setJoystick(x, y)}
-          onSprintChange={(active) => engineRef.current?.setSprint(active)}
           onJump={() => engineRef.current?.triggerJump()}
           onInteract={() => engineRef.current?.triggerPrimaryInteract()}
           onEmote={(emote) => engineRef.current?.triggerEmote(emote)}
           onSwitchCharacter={handleSelectCharacter}
           onTogglePhotoMode={() => engineRef.current?.togglePhotoMode()}
           onResetCamera={() => engineRef.current?.resetCamera()}
-          onToggleMute={() =>
-            handleSettingsChange({ ...settings, muted: !settings.muted })
-          }
+          onToggleMute={handleToggleMute}
           onOpenSettings={() => setSettingsOpen(true)}
           onLeaveRoom={handleLeaveRoom}
           onCloseRoom={handleCloseRoom}
+          musicAutoplayBlocked={musicState.autoplayBlocked}
+          onResumeBlockedMusic={handleResumeBlockedMusic}
         />
       )}
 
       {settingsOpen && (
         <SettingsModal
           settings={settings}
-          onChange={handleSettingsChange}
-          onClose={() => setSettingsOpen(false)}
+          profile={profile}
+          session={session}
+          hud={hud}
+          musicState={musicState}
+          onPreview={handleSettingsPreview}
+          onSaveAndClose={handleSaveSettingsAndClose}
+          onCancel={handleCancelSettings}
+          onSelectTrack={handleSelectTrack}
+          onPrevTrack={handlePrevTrack}
+          onNextTrack={handleNextTrack}
+          onToggleMusicPlay={handleToggleMusicPlay}
+          onTestSound={handleTestSound}
+          onSwitchCharacter={handleSelectCharacter}
         />
       )}
+
+      <MobileOrientationGuard />
     </div>
   );
 }

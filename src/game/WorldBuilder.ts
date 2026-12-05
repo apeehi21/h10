@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { GraphicsQuality } from '../types/game.ts';
 import type { ProceduralTextureSet } from './textures.ts';
 import {
   DOG_POS,
@@ -8,6 +9,7 @@ import {
   LAMP_POSITIONS,
   ROCK_POSITIONS,
   SIGNPOST_POS,
+  SMALL_STONE_POSITIONS,
   TREE_POSITIONS,
 } from './WorldData.ts';
 
@@ -35,6 +37,9 @@ export class WorldBuilder {
   private fireworks: FireworkBurst[] = [];
   private porchSwingSeat!: THREE.Group;
   private moonLight!: THREE.DirectionalLight;
+  private sceneFog: THREE.FogExp2 | null = null;
+  private graphicsQuality: GraphicsQuality = 'high';
+  private updateFrameCount = 0;
 
   constructor(
     scene: THREE.Scene,
@@ -55,9 +60,32 @@ export class WorldBuilder {
     scene.add(this.group);
   }
 
-  setGraphicsQuality(high: boolean, isSoftwareGl: boolean): void {
-    this.moonLight.castShadow = high && !isSoftwareGl;
-    this.fireflyPoints.visible = high || !isSoftwareGl;
+  setGraphicsQuality(quality: GraphicsQuality, isSoftwareGl: boolean): void {
+    this.graphicsQuality = quality;
+    const shadowsEnabled = !isSoftwareGl && quality !== 'low';
+    this.moonLight.castShadow = shadowsEnabled;
+
+    const targetShadowSize = quality === 'high' ? 1024 : 512;
+    if (
+      shadowsEnabled &&
+      (this.moonLight.shadow.mapSize.x !== targetShadowSize ||
+        this.moonLight.shadow.mapSize.y !== targetShadowSize)
+    ) {
+      this.moonLight.shadow.mapSize.set(targetShadowSize, targetShadowSize);
+      if (this.moonLight.shadow.map) {
+        this.moonLight.shadow.map.dispose();
+        this.moonLight.shadow.map = null;
+      }
+      this.moonLight.shadow.needsUpdate = true;
+    }
+
+    this.fireflyPoints.visible =
+      quality === 'high' || (quality === 'medium' && !isSoftwareGl);
+
+    if (this.sceneFog) {
+      this.sceneFog.density =
+        quality === 'low' ? 0.0095 : quality === 'medium' ? 0.008 : 0.0072;
+    }
   }
 
   setGazeboLights(on: boolean): void {
@@ -142,8 +170,11 @@ export class WorldBuilder {
       this.porchSwingSeat.rotation.x = Math.sin(elapsed * 1.45) * 0.08;
     }
 
-    // 3. Moonlight ocean waves
-    if (this.oceanMesh) {
+    // 3. Moonlight ocean waves (throttled on Low/Medium quality for real CPU/GPU savings)
+    this.updateFrameCount = (this.updateFrameCount + 1) % 60;
+    const waveStride =
+      this.graphicsQuality === 'low' ? 3 : this.graphicsQuality === 'medium' ? 2 : 1;
+    if (this.oceanMesh && this.updateFrameCount % waveStride === 0) {
       const pos = this.oceanMesh.geometry.attributes.position as THREE.BufferAttribute;
       for (let i = 0; i < pos.count; i++) {
         const vx = pos.getX(i);
@@ -214,7 +245,8 @@ export class WorldBuilder {
   private buildSkyAndLighting(scene: THREE.Scene, isSoftwareGl: boolean): void {
     // Rich starlit twilight sky inspired by the reference video
     scene.background = new THREE.Color('#272452');
-    scene.fog = new THREE.FogExp2('#272452', 0.0072);
+    this.sceneFog = new THREE.FogExp2('#272452', 0.0072);
+    scene.fog = this.sceneFog;
 
     // Sky dome gradient
     const skyCanvas = document.createElement('canvas');
@@ -1262,7 +1294,7 @@ export class WorldBuilder {
   }
 
   private buildRocks(isSoftwareGl: boolean): void {
-    // Stylized low-poly boulders matching ROCK_POSITIONS colliders 1:1
+    // 1. Stylized large solid boulders matching ROCK_POSITIONS colliders 1:1
     const rockGeo = new THREE.DodecahedronGeometry(1, 0);
     const rockMat = new THREE.MeshStandardMaterial({
       color: '#737083',
@@ -1278,9 +1310,9 @@ export class WorldBuilder {
     const tint = new THREE.Color();
 
     ROCK_POSITIONS.forEach((rock, i) => {
-      dummy.position.set(rock.x, rock.height * 0.38, rock.z);
+      dummy.position.set(rock.x, rock.height * 0.42, rock.z);
       dummy.rotation.set((i % 3) * 0.14, rock.rotY, ((i + 1) % 3) * 0.12);
-      dummy.scale.set(rock.radius, rock.height * 0.65, rock.radius * 0.92);
+      dummy.scale.set(rock.radius, rock.height * 0.68, rock.radius * 0.92);
       dummy.updateMatrix();
       instancedRocks.setMatrixAt(i, dummy.matrix);
 
@@ -1290,6 +1322,36 @@ export class WorldBuilder {
 
     instancedRocks.computeBoundingSphere();
     this.group.add(instancedRocks);
+
+    // 2. Low jumpable small stones matching SMALL_STONE_POSITIONS colliders 1:1
+    const smallStoneGeo = new THREE.CylinderGeometry(0.86, 1.0, 1.0, 7);
+    const smallStoneMat = new THREE.MeshStandardMaterial({
+      color: '#9591a3',
+      roughness: 0.85,
+      metalness: 0.05,
+      flatShading: true,
+    });
+    const instancedStones = new THREE.InstancedMesh(
+      smallStoneGeo,
+      smallStoneMat,
+      SMALL_STONE_POSITIONS.length,
+    );
+    instancedStones.castShadow = !isSoftwareGl;
+    instancedStones.receiveShadow = true;
+
+    SMALL_STONE_POSITIONS.forEach((stone, i) => {
+      dummy.position.set(stone.x, stone.height * 0.5, stone.z);
+      dummy.rotation.set(0, stone.rotY, 0);
+      dummy.scale.set(stone.radius, stone.height, stone.radius * 0.94);
+      dummy.updateMatrix();
+      instancedStones.setMatrixAt(i, dummy.matrix);
+
+      tint.setHSL(0.11 + (i % 3) * 0.03, 0.12, 0.56 + (i % 3) * 0.04);
+      instancedStones.setColorAt(i, tint);
+    });
+
+    instancedStones.computeBoundingSphere();
+    this.group.add(instancedStones);
   }
 
   private buildAmbientParticles(isSoftwareGl: boolean): void {

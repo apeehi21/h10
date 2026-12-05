@@ -1,24 +1,22 @@
 import crypto from 'node:crypto';
-import { isValidRoomCode, MAX_PLAYERS_PER_ROOM } from '../shared/protocol.ts';
+import {
+  isValidRoomCode,
+  MAX_PLAYERS_PER_ROOM,
+} from '../shared/protocol.ts';
 import { WorldRoom } from './WorldRoom.ts';
 
-const DEFAULT_EMPTY_EXPIRY_MS = 300_000; // 5 minutes
+const MAX_ACTIVE_ROOMS = 500;
 
 export class RoomManager {
   private rooms = new Map<string, WorldRoom>();
-  private readonly emptyExpiryMs: number;
-
-  constructor(emptyExpiryMs?: number) {
-    const envMs = Number(process.env.ROOM_EMPTY_EXPIRY_MS);
-    this.emptyExpiryMs =
-      emptyExpiryMs ??
-      (Number.isFinite(envMs) && envMs >= 10_000 ? envMs : DEFAULT_EMPTY_EXPIRY_MS);
-  }
 
   createRoom(): WorldRoom {
+    if (this.rooms.size >= MAX_ACTIVE_ROOMS) {
+      throw new Error('Server room capacity reached. Please try again shortly.');
+    }
     const code = this.generateUniqueCode();
-    const room = new WorldRoom(code, this.emptyExpiryMs, (expiredCode) => {
-      this.rooms.delete(expiredCode);
+    const room = new WorldRoom(code, (disposedCode) => {
+      this.rooms.delete(disposedCode);
     });
     this.rooms.set(code, room);
     return room;
@@ -64,14 +62,14 @@ export class RoomManager {
         valid: false,
         code: check.code ?? 'ROOM_FULL',
         message: check.reason ?? `Room is full (max ${MAX_PLAYERS_PER_ROOM} players).`,
-        playerCount: room.playerCount,
+        playerCount: room.connectedCount,
         maxPlayers: MAX_PLAYERS_PER_ROOM,
       };
     }
 
     return {
       valid: true,
-      playerCount: room.playerCount,
+      playerCount: room.connectedCount,
       maxPlayers: MAX_PLAYERS_PER_ROOM,
     };
   }
@@ -81,7 +79,7 @@ export class RoomManager {
   }
 
   private generateUniqueCode(): string {
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 200; attempt++) {
       const code = String(crypto.randomInt(100_000, 1_000_000));
       if (!this.rooms.has(code)) {
         return code;

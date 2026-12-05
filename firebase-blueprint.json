@@ -2,7 +2,7 @@
   "entities": {
     "PlayerProfile": {
       "title": "PlayerProfile",
-      "description": "Persistent player display name and stylized chibi character appearance (no PII).",
+      "description": "Owner-only persistent player display name and stylized chibi character appearance (zero PII; temporary rooms and room chat are never stored in Firestore).",
       "type": "object",
       "properties": {
         "uid": {
@@ -79,153 +79,12 @@
         "createdAt",
         "updatedAt"
       ]
-    },
-    "WorldRoom": {
-      "title": "WorldRoom",
-      "description": "Private 6-digit multiplayer world session with strict 4-player capacity.",
-      "type": "object",
-      "properties": {
-        "roomCode": {
-          "type": "string",
-          "minLength": 6,
-          "maxLength": 6,
-          "pattern": "^[0-9]{6}$"
-        },
-        "hostId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "status": {
-          "type": "string",
-          "enum": ["active", "closed"]
-        },
-        "maxPlayers": {
-          "type": "number"
-        },
-        "memberIds": {
-          "type": "array",
-          "description": "Bounded list of up to 4 member Firebase UIDs."
-        },
-        "gazeboLightsOn": {
-          "type": "boolean"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "roomCode",
-        "hostId",
-        "status",
-        "maxPlayers",
-        "memberIds",
-        "gazeboLightsOn",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "RoomChatMessage": {
-      "title": "RoomChatMessage",
-      "description": "Persistent room-scoped chat message visible only to current room members.",
-      "type": "object",
-      "properties": {
-        "roomCode": {
-          "type": "string",
-          "minLength": 6,
-          "maxLength": 6,
-          "pattern": "^[0-9]{6}$"
-        },
-        "senderId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "senderName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 20
-        },
-        "text": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 200
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["roomCode", "senderId", "senderName", "text", "createdAt"]
-    },
-    "WorldMoment": {
-      "title": "WorldMoment",
-      "description": "Shared world interaction event logged in a private room (fireworks, coffee, photos, high-fives).",
-      "type": "object",
-      "properties": {
-        "roomCode": {
-          "type": "string",
-          "minLength": 6,
-          "maxLength": 6,
-          "pattern": "^[0-9]{6}$"
-        },
-        "kind": {
-          "type": "string",
-          "enum": ["fireworks", "coffee_served", "gazebo_lights", "highfive_spark", "photo_flash"]
-        },
-        "actorId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "actorName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 20
-        },
-        "location": {
-          "type": "string",
-          "enum": [
-            "courtyard",
-            "romantic_house",
-            "coffee_shop",
-            "moonlight_beach",
-            "love_garden",
-            "fun_fair"
-          ]
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["roomCode", "kind", "actorId", "actorName", "location", "createdAt"]
     }
   },
   "firestore": {
     "/profiles/{userId}": {
       "schema": { "$ref": "#/entities/PlayerProfile" },
-      "description": "Owner-only persistent player display name and chibi character appearance."
-    },
-    "/rooms/{roomCode}": {
-      "schema": { "$ref": "#/entities/WorldRoom" },
-      "description": "Private 6-digit room metadata, bounded 4-player membership list, and shared world toggles."
-    },
-    "/rooms/{roomCode}/messages/{messageId}": {
-      "schema": { "$ref": "#/entities/RoomChatMessage" },
-      "description": "Room-isolated append-only chat history."
-    },
-    "/rooms/{roomCode}/moments/{momentId}": {
-      "schema": { "$ref": "#/entities/WorldMoment" },
-      "description": "Room-isolated log of shared activities (fireworks, coffee orders, photo poses, high-fives)."
+      "description": "Owner-only persistent player display name and chibi character appearance. Temporary multiplayer rooms and chat remain strictly in WebSocket server memory."
     }
   }
 }

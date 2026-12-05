@@ -6,6 +6,7 @@ export type AnimationState =
   | 'run'
   | 'jump'
   | 'sit'
+  | 'sleep'
   | 'wave'
   | 'highfive'
   | 'dance';
@@ -55,6 +56,7 @@ export const CHARACTER_MODELS: Record<CharacterType, CharacterAppearance> = {
 
 export interface PlayerNetworkState {
   id: string;
+  publicId: string;
   name: string;
   characterType: CharacterType;
   isHost: boolean;
@@ -69,6 +71,8 @@ export interface PlayerNetworkState {
   sittingAt: string | null;
   activeRide: string | null;
   holdingItem: string | null;
+  interactingWith: string | null;
+  interactionMode: 'none' | 'targeted' | 'chatting';
   connected: boolean;
   lastEmoteAt: number;
 }
@@ -99,6 +103,37 @@ export interface ChatMessage {
   timestamp: number;
 }
 
+export interface MusicTrackSlotDef {
+  index: number;
+  label: string;
+  filePath: string | null;
+}
+
+/**
+ * Shared 4-track music slot manifest.
+ * Slot 0 uses the user-provided MP3 static asset; Slots 1–3 remain cleanly reserved
+ * until the remaining tracks are uploaded. Audio bytes are never sent over WebSocket.
+ */
+export const SHARED_MUSIC_TRACK_SLOTS: ReadonlyArray<MusicTrackSlotDef> = [
+  {
+    index: 0,
+    label: 'Track 1 — ReelAudio-81828',
+    filePath: 'assets/aistudio/ReelAudio-81828_291fa337.mp3',
+  },
+  { index: 1, label: 'Track 2', filePath: null },
+  { index: 2, label: 'Track 3', filePath: null },
+  { index: 3, label: 'Track 4', filePath: null },
+];
+
+export interface RoomMusicState {
+  trackIndex: number;
+  isPlaying: boolean;
+  startedAtServerTime: number;
+  offsetSeconds: number;
+  updatedBy: string | null;
+  updatedByName: string | null;
+}
+
 export interface RoomSnapshot {
   roomCode: string;
   hostId: string;
@@ -106,15 +141,20 @@ export interface RoomSnapshot {
   players: PlayerNetworkState[];
   objects: Record<string, SharedObjectState>;
   gazeboLightsOn: boolean;
+  music: RoomMusicState;
   serverTime: number;
 }
 
 export const MAX_PLAYERS_PER_ROOM = 4;
 export const SERVER_TICK_MS = 50; // 20 Hz authoritative broadcast
 export const WORLD_BOUND_LIMIT = 58;
-export const MAX_CHAT_LENGTH = 200;
+export const MAX_CHAT_LENGTH = 4000; // Server safety limit only; no word limit
+export const MAX_ROOM_CHAT_MESSAGES = 6; // Shared room-wide FIFO message queue
 export const MIN_NICKNAME_LENGTH = 2;
 export const MAX_NICKNAME_LENGTH = 16;
+export const DEFAULT_INTERACT_RADIUS = 4.2;
+export const MIN_INTERACT_RADIUS = 2.5;
+export const MAX_INTERACT_RADIUS = 7.0;
 
 export const SPAWN_POINTS: ReadonlyArray<{ x: number; y: number; z: number; rotY: number }> = [
   { x: -1.8, y: 0, z: 3.5, rotY: Math.PI },
@@ -151,11 +191,33 @@ export const VALID_ANIMS: ReadonlySet<string> = new Set([
   'run',
   'jump',
   'sit',
+  'sleep',
   'wave',
   'highfive',
   'dance',
 ]);
 export const VALID_UPPER_EMOTES: ReadonlySet<string> = new Set(['none', 'wave']);
+export const VALID_INTERACTIVE_OBJECT_IDS: ReadonlySet<string> = new Set([
+  'house_swing_left',
+  'house_swing_right',
+  'house_chair_1',
+  'house_chair_2',
+  'house_sofa',
+  'house_bed',
+  'cafe_counter',
+  'cafe_chair_1',
+  'cafe_chair_2',
+  'cafe_chair_3',
+  'beach_lounger_1',
+  'beach_lounger_2',
+  'beach_campfire_log',
+  'garden_gazebo_lights',
+  'garden_bench_1',
+  'garden_photo_arch',
+  'ferris_wheel_board',
+  'fair_fireworks',
+  'courtyard_fireworks',
+]);
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -250,6 +312,10 @@ export type ClientMessage =
       characterType: CharacterType;
       appearance?: CharacterAppearance;
       reconnectToken?: string;
+      clientId?: string;
+    }
+  | {
+      type: 'leave_room';
     }
   | {
       type: 'move';
@@ -277,6 +343,8 @@ export type ClientMessage =
       action:
         | 'sit'
         | 'stand'
+        | 'sleep'
+        | 'wake'
         | 'ride'
         | 'leave_ride'
         | 'order_coffee'
@@ -287,8 +355,18 @@ export type ClientMessage =
       standPos?: SeatTransform;
     }
   | {
+      type: 'player_interact_state';
+      targetPlayerId: string | null;
+      mode: 'none' | 'targeted' | 'chatting';
+    }
+  | {
       type: 'chat';
       text: string;
+    }
+  | {
+      type: 'music_control';
+      action: 'select' | 'play' | 'pause' | 'next' | 'prev';
+      trackIndex?: number;
     }
   | {
       type: 'close_room';
@@ -329,6 +407,12 @@ export type ServerMessage =
   | {
       type: 'chat_message';
       message: ChatMessage;
+      chatHistory: ChatMessage[];
+    }
+  | {
+      type: 'music_state';
+      music: RoomMusicState;
+      serverTime: number;
     }
   | {
       type: 'room_closed';

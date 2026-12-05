@@ -1,14 +1,11 @@
 import { useEffect, useState } from 'react';
 import {
   Camera,
-  Check,
-  Copy,
-  Footprints,
   Hand,
   LogOut,
-  MapPin,
   MessageSquare,
   Music,
+  Play,
   Power,
   RotateCcw,
   Settings,
@@ -16,6 +13,7 @@ import {
   Users,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import type { CharacterType } from '../../shared/protocol.ts';
 import type {
@@ -33,12 +31,13 @@ interface GameHUDProps {
   settings: GameSettings;
   characterType: CharacterType;
   notices: WorldNotice[];
-  unreadChat: number;
+  selectedPlayerId: string | null;
   chatOpen: boolean;
-  onToggleChat: () => void;
+  onSelectNearbyPlayer: (playerId: string | null) => void;
+  onOpenProximityChat: () => void;
+  onCloseChat: () => void;
   onSendChat: (text: string) => void;
   onJoystickMove: (x: number, y: number) => void;
-  onSprintChange: (active: boolean) => void;
   onJump: () => void;
   onInteract: () => void;
   onEmote: (emote: 'wave' | 'highfive' | 'dance') => void;
@@ -49,6 +48,8 @@ interface GameHUDProps {
   onOpenSettings: () => void;
   onLeaveRoom: () => void;
   onCloseRoom: () => void;
+  musicAutoplayBlocked: boolean;
+  onResumeBlockedMusic: () => void;
 }
 
 export function GameHUD({
@@ -57,12 +58,13 @@ export function GameHUD({
   settings,
   characterType,
   notices,
-  unreadChat,
+  selectedPlayerId,
   chatOpen,
-  onToggleChat,
+  onSelectNearbyPlayer,
+  onOpenProximityChat,
+  onCloseChat,
   onSendChat,
   onJoystickMove,
-  onSprintChange,
   onJump,
   onInteract,
   onEmote,
@@ -73,11 +75,11 @@ export function GameHUD({
   onOpenSettings,
   onLeaveRoom,
   onCloseRoom,
+  musicAutoplayBlocked,
+  onResumeBlockedMusic,
 }: GameHUDProps) {
   const [rosterOpen, setRosterOpen] = useState(false);
   const [emoteMenuOpen, setEmoteMenuOpen] = useState(false);
-  const [mobileSprintOn, setMobileSprintOn] = useState(false);
-  const [copied, setCopied] = useState(false);
   const [isTouchDevice, setIsTouchDevice] = useState(false);
 
   useEffect(() => {
@@ -89,80 +91,51 @@ export function GameHUD({
 
   const isHost = session.hostId === session.playerId;
   const showJoystick = isTouchDevice || settings.showDesktopJoystick;
+  const connectedPlayerCount = Math.max(
+    1,
+    session.players.filter((p) => p.connected).length,
+  );
+  const selectedNearbyPlayer = (() => {
+    if (selectedPlayerId === null) return null;
+    const nearby = hud.nearbyPlayers.find((p) => p.id === selectedPlayerId);
+    if (!nearby) return null;
+    const active = session.players.find((p) => p.id === selectedPlayerId);
+    if (!active || !active.connected) return null;
+    return nearby;
+  })();
 
-  const copyCode = async () => {
-    try {
-      await navigator.clipboard.writeText(session.roomCode);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore
-    }
-  };
-
-  const toggleSprint = (e: React.PointerEvent) => {
-    e.stopPropagation();
-    const next = !mobileSprintOn;
-    setMobileSprintOn(next);
-    onSprintChange(next);
-  };
+  const isOccupiedPose = hud.isSitting || hud.isSleeping || hud.isRiding;
 
   return (
-    <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-3 sm:p-4 select-none">
-      {/* Top Row: Location & Room Info (Left) | Quick Utility Controls (Right) */}
-      <div className="flex items-start justify-between gap-3">
-        {/* Top-Left Room & Location Bar */}
+    <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-2.5 sm:p-4 pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] pt-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.5rem,env(safe-area-inset-bottom))] select-none overflow-hidden">
+      {/* Top Row: Compact Player Count (Left) | Utility Icons (Right, no global Chat button) */}
+      <div className="flex items-start justify-between gap-2 min-w-0">
+        {/* Top-Left Player Count Indicator (1/4 – 4/4) in the former Location indicator position */}
         <div
-          className="pointer-events-auto flex flex-col items-start gap-2"
+          className="pointer-events-auto flex flex-col items-start gap-2 min-w-0"
           onPointerDown={(e) => e.stopPropagation()}
         >
-          <div className="flex items-center gap-2.5 px-3.5 py-2 rounded-2xl bg-[#151228]/88 border border-amber-200/20 shadow-lg">
-            <div className="flex items-center gap-1.5 text-amber-300">
-              <MapPin className="w-4 h-4 shrink-0" />
-              <span className="font-display text-xs sm:text-sm font-semibold text-[#fbf7ef] whitespace-nowrap">
-                {hud.locationName}
-              </span>
-            </div>
+          <button
+            type="button"
+            onClick={() => setRosterOpen((v) => !v)}
+            aria-label={`Players in room: ${connectedPlayerCount} of ${session.maxPlayers}`}
+            aria-expanded={rosterOpen}
+            title="Players in room"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-[#151228]/88 hover:bg-[#221d3d] border border-amber-200/20 shadow-lg text-xs font-mono-code font-semibold text-[#fbf7ef] tabular-nums cursor-pointer transition-colors whitespace-nowrap shrink-0"
+          >
+            <Users className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            <span>
+              {connectedPlayerCount}/{session.maxPlayers}
+            </span>
+          </button>
 
-            <span className="text-white/20" aria-hidden="true">|</span>
-
-            <button
-              type="button"
-              onClick={copyCode}
-              title="Copy private room code"
-              className="flex items-center gap-1.5 text-xs font-mono-code font-semibold text-amber-200 hover:text-amber-100 cursor-pointer whitespace-nowrap"
-            >
-              <span>{session.roomCode}</span>
-              {copied ? (
-                <Check className="w-3.5 h-3.5 text-emerald-300" />
-              ) : (
-                <Copy className="w-3.5 h-3.5 opacity-80" />
-              )}
-            </button>
-
-            <span className="text-white/20" aria-hidden="true">|</span>
-
-            <button
-              type="button"
-              onClick={() => setRosterOpen((v) => !v)}
-              className="flex items-center gap-1.5 text-xs font-medium text-slate-200 hover:text-white cursor-pointer whitespace-nowrap"
-            >
-              <Users className="w-3.5 h-3.5 text-amber-300" />
-              <span className="font-mono-code">
-                {session.players.length}/{session.maxPlayers}
-              </span>
-            </button>
-          </div>
-
-          {/* Expandable Room Roster & Controls */}
+          {/* Expandable Room Roster & Room Controls */}
           {rosterOpen && (
-            <div className="w-64 rounded-2xl bg-[#151228]/94 border border-amber-200/20 p-3.5 shadow-2xl space-y-3">
+            <div className="w-[min(272px,calc(100vw-1.5rem))] max-h-[calc(100dvh-5.5rem)] overflow-y-auto world-scroll rounded-2xl bg-[#151228]/94 border border-amber-200/20 p-3 sm:p-3.5 shadow-2xl space-y-2.5 sm:space-y-3">
               <div className="flex items-center justify-between text-xs text-slate-300">
                 <span className="font-semibold text-[#fbf7ef]">Players in Room</span>
-                <span className="font-mono-code text-amber-200">
-                  {session.connectionState === 'connected' && session.latencyMs !== null
-                    ? `${session.latencyMs}ms`
-                    : session.connectionState}
+                <span className="font-mono-code text-amber-200 tabular-nums">
+                  {connectedPlayerCount}/{session.maxPlayers}
                 </span>
               </div>
 
@@ -170,19 +143,21 @@ export function GameHUD({
                 {session.players.map((p) => (
                   <div
                     key={p.id}
-                    className="flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-white/5 text-xs"
+                    className="flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-white/5 text-xs gap-2"
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <span
                         className="w-3 h-3 rounded-full shrink-0 border border-white/30"
                         style={{ backgroundColor: p.appearance.primaryColor }}
                       />
-                      <span className="truncate text-[#fbf7ef] font-medium">
-                        {p.name}
-                        {p.id === session.playerId ? ' (You)' : ''}
-                      </span>
+                      <div className="min-w-0">
+                        <div className="truncate text-[#fbf7ef] font-medium leading-tight">
+                          {p.isHost ? `★ ${p.name}` : p.name}
+                          {p.id === session.playerId ? ' (You)' : ''}
+                        </div>
+                      </div>
                     </div>
-                    <span className="text-[11px] text-amber-300/90 shrink-0 ml-2">
+                    <span className="text-[11px] text-amber-300/90 shrink-0">
                       {p.isHost ? 'Host' : p.connected ? 'Online' : 'Reconnecting'}
                     </span>
                   </div>
@@ -245,17 +220,19 @@ export function GameHUD({
           )}
         </div>
 
-        {/* Top-Right Utility Toolbar */}
+        {/* Top-Right Compact Utility Toolbar + Proximity Chat Panel (opens ONLY via nearby player interaction) */}
         <div
-          className="pointer-events-auto flex flex-col items-end gap-2"
-          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-none flex flex-col items-end gap-2 shrink-0"
         >
-          <div className="flex items-center gap-1.5">
+          <div
+            className="pointer-events-auto flex items-center gap-1 sm:gap-1.5"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
             <button
               type="button"
               onClick={onToggleMute}
               aria-label={settings.muted ? 'Unmute audio' : 'Mute audio'}
-              className="w-10 h-10 rounded-xl bg-[#151228]/88 hover:bg-[#221d3d] border border-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[#151228]/88 hover:bg-[#221d3d] border border-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
             >
               {settings.muted ? (
                 <VolumeX className="w-4 h-4 text-rose-300" />
@@ -269,7 +246,7 @@ export function GameHUD({
               onClick={onTogglePhotoMode}
               aria-label="Toggle photo pose camera"
               title="Photo Pose Camera"
-              className={`w-10 h-10 rounded-xl border flex items-center justify-center cursor-pointer transition-colors ${
+              className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-colors ${
                 hud.isPhotoMode
                   ? 'bg-amber-400 border-amber-200 text-[#19142c]'
                   : 'bg-[#151228]/88 hover:bg-[#221d3d] border-white/15 text-slate-200'
@@ -283,7 +260,7 @@ export function GameHUD({
               onClick={onResetCamera}
               aria-label="Reset camera angle"
               title="Reset Camera"
-              className="w-10 h-10 rounded-xl bg-[#151228]/88 hover:bg-[#221d3d] border border-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[#151228]/88 hover:bg-[#221d3d] border border-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
             >
               <RotateCcw className="w-4 h-4" />
             </button>
@@ -292,49 +269,47 @@ export function GameHUD({
               type="button"
               onClick={onOpenSettings}
               aria-label="Open settings"
-              className="w-10 h-10 rounded-xl bg-[#151228]/88 hover:bg-[#221d3d] border border-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
+              title="Settings"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[#151228]/88 hover:bg-[#221d3d] border border-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
             >
               <Settings className="w-4 h-4" />
             </button>
-
-            <button
-              type="button"
-              onClick={onToggleChat}
-              aria-label="Toggle room chat"
-              className={`relative h-10 px-3 rounded-xl border flex items-center gap-1.5 text-xs font-semibold cursor-pointer transition-colors ${
-                chatOpen
-                  ? 'bg-amber-400 border-amber-200 text-[#19142c]'
-                  : 'bg-[#151228]/88 hover:bg-[#221d3d] border-amber-200/20 text-[#fbf7ef]'
-              }`}
-            >
-              <MessageSquare className="w-4 h-4" />
-              <span className="hidden sm:inline">Chat</span>
-              {unreadChat > 0 && !chatOpen && (
-                <span className="ml-0.5 px-1.5 py-0.5 rounded-md bg-amber-400 text-[#19142c] text-[10px] font-bold font-mono-code">
-                  {unreadChat > 9 ? '9+' : unreadChat}
-                </span>
-              )}
-            </button>
           </div>
 
-          {chatOpen && (
-            <ChatPanel
-              messages={session.chatMessages}
-              localPlayerId={session.playerId}
-              onSend={onSendChat}
-              onClose={onToggleChat}
-            />
+          {chatOpen && selectedNearbyPlayer && (
+            <div className="pointer-events-auto">
+              <ChatPanel
+                messages={session.chatMessages}
+                localPlayerId={session.playerId}
+                targetPlayerName={selectedNearbyPlayer.name}
+                onSend={onSendChat}
+                onClose={onCloseChat}
+              />
+            </div>
           )}
         </div>
       </div>
 
-      {/* Center-Top Transient World Notices */}
-      {notices.length > 0 && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5 pointer-events-none">
+      {/* Center-Top Transient World Notices & Graceful Autoplay Resume Prompt */}
+      {(notices.length > 0 || musicAutoplayBlocked) && (
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5 pointer-events-none">
+          {musicAutoplayBlocked && (
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onResumeBlockedMusic();
+              }}
+              className="pointer-events-auto touch-none px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#19142c] text-xs font-display font-bold shadow-lg border border-amber-100/60 flex items-center gap-1.5 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Tap to Play Room Music</span>
+            </button>
+          )}
           {notices.slice(-2).map((n) => (
             <div
               key={n.id}
-              className={`px-4 py-2 rounded-xl text-xs font-medium shadow-lg border ${
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-medium shadow-lg border ${
                 n.tone === 'error'
                   ? 'bg-rose-950/92 border-rose-400/40 text-rose-100'
                   : n.tone === 'warm'
@@ -348,43 +323,110 @@ export function GameHUD({
         </div>
       )}
 
-      {/* Bottom Row: Multi-Touch Joystick (Left) | Sit/Interact Prompt (Center) | Independent Multi-Touch Actions (Right) */}
-      <div className="flex items-end justify-between gap-3">
-        {/* Bottom-Left: Virtual Joystick (touch devices or desktop toggle) */}
-        <div className="pointer-events-auto flex items-end gap-2.5">
-          {showJoystick ? (
-            <>
+      {/* Bottom Row: Joystick (Bottom-Left) | Contextual Nearby Player & World Prompts (Center) | Interact above Jump + Emotes left of Jump (Bottom-Right) */}
+      <div className="flex items-end justify-between gap-2 sm:gap-3 min-w-0">
+        {/* Bottom-Left: Virtual Joystick in original position (no separate Run button) */}
+        <div className="pointer-events-none flex items-end shrink-0">
+          {showJoystick && (
+            <div className="pointer-events-auto">
               <VirtualJoystick onMove={onJoystickMove} />
-              <button
-                type="button"
-                onPointerDown={toggleSprint}
-                className={`h-11 px-3 rounded-xl border text-xs font-display font-bold flex items-center gap-1.5 touch-none cursor-pointer transition-colors ${
-                  mobileSprintOn
-                    ? 'bg-amber-400 border-amber-200 text-[#19142c]'
-                    : 'bg-[#151228]/85 border-white/15 text-slate-200'
-                }`}
-              >
-                <Footprints className="w-3.5 h-3.5" />
-                <span>Run</span>
-              </button>
-            </>
-          ) : (
-            <div className="hidden md:flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#151228]/82 border border-white/12 text-[11px] text-slate-300">
-              <span>WASD Move</span>
-              <span aria-hidden="true">·</span>
-              <span>Shift Run</span>
-              <span aria-hidden="true">·</span>
-              <span>Space Jump</span>
-              <span aria-hidden="true">·</span>
-              <span>1 Wave</span>
-              <span aria-hidden="true">·</span>
-              <span>E Sit/Use</span>
             </div>
           )}
         </div>
 
-        {/* Bottom-Center: Contextual Interaction / Stand Up Prompt */}
-        <div className="flex flex-col items-center gap-2 mb-1">
+        {/* Bottom-Center: Contextual Nearby Player Target Prompt + World Interaction Prompt */}
+        <div className="pointer-events-none flex flex-col items-center gap-1.5 sm:gap-2 mb-0.5 sm:mb-1 min-w-0 max-w-[min(52vw,380px)]">
+          {/* Step 2 of Proximity Interaction: Contextual options ONLY after selecting a connected nearby player */}
+          {selectedNearbyPlayer && (
+            <div
+              className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-2xl bg-[#151228]/94 border border-amber-300/40 shadow-2xl max-w-full"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-baseline gap-1 px-1.5 max-w-[140px] sm:max-w-[170px] min-w-0">
+                <span className="text-xs font-semibold text-amber-200 truncate">
+                  {selectedNearbyPlayer.name}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onOpenProximityChat();
+                }}
+                className="touch-none px-2.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#19142c] text-xs font-display font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span>Chat</span>
+              </button>
+
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onEmote('wave');
+                }}
+                aria-label="Wave at player"
+                className="touch-none px-2 sm:px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-[#fbf7ef] text-xs font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Hand className="w-3.5 h-3.5 text-amber-300" />
+                <span className="hidden md:inline">Wave</span>
+              </button>
+
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onEmote('highfive');
+                }}
+                aria-label="High-five player"
+                className="touch-none px-2 sm:px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-[#fbf7ef] text-xs font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                <span className="hidden md:inline">High-Five</span>
+              </button>
+
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onSelectNearbyPlayer(null);
+                }}
+                aria-label="Cancel player selection"
+                className="touch-none w-7 h-7 rounded-lg hover:bg-white/10 text-slate-300 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Step 1 of Proximity Interaction: Prompt to select a connected player inside interaction radius */}
+          {!selectedNearbyPlayer && hud.nearbyPlayers.length > 0 && (
+            <div
+              className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              {hud.nearbyPlayers.map((np) => (
+                <button
+                  key={np.id}
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    onSelectNearbyPlayer(np.id);
+                  }}
+                  className="touch-none px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-2xl bg-[#151228]/92 hover:bg-[#231f3d] border border-amber-300/40 text-[11px] sm:text-xs font-display font-semibold text-[#fbf7ef] shadow-xl flex items-center gap-1.5 sm:gap-2 cursor-pointer transition-transform active:scale-95"
+                >
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/40"
+                    style={{ backgroundColor: np.primaryColor }}
+                  />
+                  <span className="truncate max-w-[160px]">Interact with {np.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Contextual World Object Interaction / Stand Up Prompt */}
           {hud.nearbyInteraction && (
             <button
               type="button"
@@ -395,20 +437,24 @@ export function GameHUD({
                   onInteract();
                 }
               }}
-              className="pointer-events-auto touch-none px-5 py-2.5 rounded-2xl bg-amber-400 hover:bg-amber-300 disabled:bg-[#231f3a] disabled:text-slate-400 text-[#19142c] font-display font-bold text-sm shadow-xl border border-amber-200/60 flex items-center gap-2.5 transition-transform active:scale-95 cursor-pointer"
+              className="pointer-events-auto touch-none px-3.5 py-1.5 sm:px-4 sm:py-2 rounded-2xl bg-amber-400 hover:bg-amber-300 disabled:bg-[#231f3a] disabled:text-slate-400 text-[#19142c] font-display font-bold text-xs sm:text-sm shadow-xl border border-amber-200/60 flex items-center gap-2 transition-transform active:scale-95 cursor-pointer max-w-full"
             >
-              <span className="px-1.5 py-0.5 rounded-md bg-[#19142c]/15 font-mono-code text-xs">
+              <span className="hidden md:inline-block px-1.5 py-0.5 rounded-md bg-[#19142c]/15 font-mono-code text-[11px]">
                 E
               </span>
-              <span>{hud.nearbyInteraction.label}</span>
+              <span className="truncate">{hud.nearbyInteraction.label}</span>
             </button>
           )}
         </div>
 
-        {/* Bottom-Right: Multi-Touch Action & Emote Controls */}
-        <div className="pointer-events-auto flex flex-col items-end gap-2">
+        {/* Bottom-Right Controls: Interact directly above Jump; Emotes in previous Interact slot (left of Jump) */}
+        <div className="pointer-events-none flex flex-col items-end gap-2 shrink-0">
+          {/* Emote menu tray opens cleanly above Emotes button without overlapping Interact or Jump */}
           {emoteMenuOpen && (
-            <div className="flex items-center gap-1.5 p-1.5 rounded-2xl bg-[#151228]/92 border border-amber-200/20 shadow-xl">
+            <div
+              className="pointer-events-auto flex items-center gap-1 p-1.5 rounded-2xl bg-[#151228]/94 border border-amber-200/25 shadow-xl"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
               <button
                 type="button"
                 onPointerDown={(e) => {
@@ -416,10 +462,10 @@ export function GameHUD({
                   onEmote('wave');
                   setEmoteMenuOpen(false);
                 }}
-                className="touch-none px-3 py-2 rounded-xl bg-white/8 hover:bg-amber-400 hover:text-[#19142c] text-xs font-semibold text-[#fbf7ef] flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="touch-none px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-white/8 hover:bg-amber-400 hover:text-[#19142c] text-xs font-semibold text-[#fbf7ef] flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <Hand className="w-3.5 h-3.5" />
-                Wave
+                <span>Wave</span>
               </button>
               <button
                 type="button"
@@ -428,10 +474,10 @@ export function GameHUD({
                   onEmote('dance');
                   setEmoteMenuOpen(false);
                 }}
-                className="touch-none px-3 py-2 rounded-xl bg-white/8 hover:bg-amber-400 hover:text-[#19142c] text-xs font-semibold text-[#fbf7ef] flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="touch-none px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-white/8 hover:bg-amber-400 hover:text-[#19142c] text-xs font-semibold text-[#fbf7ef] flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <Music className="w-3.5 h-3.5" />
-                Dance
+                <span>Dance</span>
               </button>
               <button
                 type="button"
@@ -440,74 +486,70 @@ export function GameHUD({
                   onEmote('highfive');
                   setEmoteMenuOpen(false);
                 }}
-                className="touch-none px-3 py-2 rounded-xl bg-white/8 hover:bg-amber-400 hover:text-[#19142c] text-xs font-semibold text-[#fbf7ef] flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="touch-none px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-white/8 hover:bg-amber-400 hover:text-[#19142c] text-xs font-semibold text-[#fbf7ef] flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                High-Five
+                <span>High-Five</span>
               </button>
             </div>
           )}
 
-          <div className="flex items-center gap-2">
-            {/* One-Tap Hand-Wave (works simultaneously while running & jumping!) */}
+          {/* Action button cluster: Emotes left of Jump; Interact stacked directly above Jump */}
+          <div className="pointer-events-none flex items-end gap-2">
+            {/* Emotes button occupies the slot left of Jump (formerly Interact) */}
             <button
               type="button"
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                onEmote('wave');
-              }}
-              aria-label="Wave hand"
-              title="Wave (works while running)"
-              className={`h-12 px-3.5 rounded-2xl border text-xs font-display font-bold flex items-center gap-1.5 shadow-lg touch-none cursor-pointer transition-colors ${
-                hud.isWaving
-                  ? 'bg-amber-400 border-amber-200 text-[#19142c]'
-                  : 'bg-[#151228]/90 hover:bg-[#231f3d] border-white/15 text-[#fbf7ef]'
-              }`}
-            >
-              <Hand className="w-4 h-4" />
-              <span className="hidden sm:inline">Wave</span>
-            </button>
-
-            <button
-              type="button"
+              aria-label="Open emotes menu"
+              aria-expanded={emoteMenuOpen}
               onPointerDown={(e) => {
                 e.stopPropagation();
                 setEmoteMenuOpen((v) => !v);
               }}
-              className={`h-12 px-3.5 rounded-2xl border text-xs font-display font-bold flex items-center gap-1.5 shadow-lg touch-none cursor-pointer transition-colors ${
+              className={`pointer-events-auto h-11 sm:h-12 px-3 sm:px-3.5 rounded-2xl border text-xs font-display font-bold flex items-center gap-1.5 shadow-lg touch-none cursor-pointer transition-colors ${
                 emoteMenuOpen
                   ? 'bg-amber-400 border-amber-200 text-[#19142c]'
                   : 'bg-[#151228]/90 hover:bg-[#231f3d] border-white/15 text-[#fbf7ef]'
               }`}
             >
               <Sparkles className="w-4 h-4" />
-              <span className="hidden sm:inline">Emotes</span>
+              <span>Emotes</span>
             </button>
 
-            <button
-              type="button"
-              disabled={!hud.nearbyInteraction || hud.nearbyInteraction.occupiedByOther}
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                if (hud.nearbyInteraction && !hud.nearbyInteraction.occupiedByOther) {
-                  onInteract();
-                }
-              }}
-              className="h-12 px-4 rounded-2xl bg-[#151228]/90 hover:bg-[#231f3d] disabled:opacity-40 border border-amber-200/30 text-xs font-display font-bold text-amber-200 shadow-lg touch-none cursor-pointer transition-colors"
-            >
-              {hud.isSitting || hud.isRiding ? 'Stand Up' : 'Interact'}
-            </button>
+            {/* Right column: Interact directly above Jump */}
+            <div className="pointer-events-none flex flex-col items-center gap-2">
+              <button
+                type="button"
+                disabled={!hud.nearbyInteraction || hud.nearbyInteraction.occupiedByOther}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  if (hud.nearbyInteraction && !hud.nearbyInteraction.occupiedByOther) {
+                    onInteract();
+                  }
+                }}
+                className="pointer-events-auto h-10 sm:h-11 min-w-[68px] sm:min-w-[76px] px-3 rounded-2xl bg-[#151228]/90 hover:bg-[#231f3d] disabled:opacity-40 border border-amber-200/35 text-[11px] sm:text-xs font-display font-bold text-amber-200 shadow-lg touch-none cursor-pointer transition-colors whitespace-nowrap"
+              >
+                {hud.isSleeping
+                  ? 'Wake Up'
+                  : isOccupiedPose
+                    ? 'Stand Up'
+                    : 'Interact'}
+              </button>
 
-            <button
-              type="button"
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                onJump();
-              }}
-              className="w-14 h-14 rounded-full bg-amber-400 hover:bg-amber-300 active:scale-95 text-[#19142c] font-display font-extrabold text-xs shadow-xl border-2 border-amber-100/70 flex items-center justify-center touch-none cursor-pointer transition-transform"
-            >
-              {hud.isSitting || hud.isRiding ? 'Stand' : 'Jump'}
-            </button>
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onJump();
+                }}
+                className="pointer-events-auto w-14 h-14 sm:w-[60px] sm:h-[60px] rounded-full bg-amber-400 hover:bg-amber-300 active:scale-95 text-[#19142c] font-display font-extrabold text-xs shadow-xl border-2 border-amber-100/70 flex items-center justify-center touch-none cursor-pointer transition-transform"
+              >
+                {hud.isSleeping
+                  ? 'Wake'
+                  : isOccupiedPose
+                    ? 'Stand'
+                    : 'Jump'}
+              </button>
+            </div>
           </div>
         </div>
       </div>

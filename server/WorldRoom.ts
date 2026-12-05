@@ -3,12 +3,16 @@ import type { WebSocket } from 'ws';
 import {
   getCanonicalAppearance,
   MAX_CHAT_LENGTH,
+  MAX_INTERACT_RADIUS,
   MAX_PLAYERS_PER_ROOM,
+  MAX_ROOM_CHAT_MESSAGES,
   sanitizeCharacterType,
   SERVER_TICK_MS,
+  SHARED_MUSIC_TRACK_SLOTS,
   SPAWN_POINTS,
   VALID_ANIMS,
   VALID_EXPRESSIONS,
+  VALID_INTERACTIVE_OBJECT_IDS,
   VALID_UPPER_EMOTES,
   validateNickname,
   WORLD_BOUND_LIMIT,
@@ -17,6 +21,7 @@ import {
   type ClientMessage,
   type FacialExpression,
   type PlayerNetworkState,
+  type RoomMusicState,
   type RoomSnapshot,
   type SeatTransform,
   type ServerMessage,
@@ -29,18 +34,37 @@ interface PlayerSession {
   state: PlayerNetworkState;
   socket: WebSocket | null;
   reconnectToken: string;
+  clientId: string | null;
+  disconnectedAt: number | null;
   disconnectTimer: ReturnType<typeof setTimeout> | null;
   waveClearTimer: ReturnType<typeof setTimeout> | null;
   chatTimestamps: number[];
+  emoteTimestamps: number[];
+  profileUpdateTimestamps: number[];
+  musicTimestamps: number[];
   lastMoveAt: number;
 }
 
-const RECONNECT_GRACE_MS = 25_000;
+const RECONNECT_GRACE_MS = 15_000;
+const UNCLAIMED_ROOM_TIMEOUT_MS = 60_000;
 const CHAT_WINDOW_MS = 5_000;
-const CHAT_MAX_PER_WINDOW = 5;
-const MAX_CHAT_HISTORY = 50;
+const CHAT_MAX_PER_WINDOW = 12;
+const EMOTE_WINDOW_MS = 2_000;
+const EMOTE_MAX_PER_WINDOW = 6;
+const PROFILE_UPDATE_WINDOW_MS = 5_000;
+const PROFILE_UPDATE_MAX_PER_WINDOW = 6;
+const MUSIC_WINDOW_MS = 3_000;
+const MUSIC_MAX_PER_WINDOW = 10;
 const FIREWORKS_COOLDOWN_MS = 3_500;
 const WAVE_DURATION_MS = 2_400;
+const MAX_INTERACT_TELEPORT_DIST = 10;
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 function isValidTransform(t: unknown): t is SeatTransform {
   if (!t || typeof t !== 'object') return false;
@@ -64,26 +88,38 @@ export class WorldRoom {
   gazeboLightsOn = true;
 
   private players = new Map<string, PlayerSession>();
+  private usedPublicIds = new Set<string>();
   private objects = new Map<string, SharedObjectState>();
   private chatHistory: ChatMessage[] = [];
+  private musicState: RoomMusicState;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
-  private emptyTimer: ReturnType<typeof setTimeout> | null = null;
+  private unclaimedTimer: ReturnType<typeof setTimeout> | null = null;
   private lastFireworksAt = 0;
   private closed = false;
-  private readonly emptyExpiryMs: number;
-  private readonly onExpired: (roomCode: string) => void;
+  private hasHadPlayer = false;
+  private readonly onDisposed: (roomCode: string) => void;
 
-  constructor(
-    roomCode: string,
-    emptyExpiryMs: number,
-    onExpired: (roomCode: string) => void,
-  ) {
+  constructor(roomCode: string, onDisposed: (roomCode: string) => void) {
     this.roomCode = roomCode;
     this.createdAt = Date.now();
-    this.emptyExpiryMs = emptyExpiryMs;
-    this.onExpired = onExpired;
+    this.onDisposed = onDisposed;
+    this.musicState = {
+      trackIndex: 0,
+      isPlaying: false,
+      startedAtServerTime: this.createdAt,
+      offsetSeconds: 0,
+      updatedBy: null,
+      updatedByName: null,
+    };
 
-    this.scheduleEmptyCleanup(Math.min(emptyExpiryMs, 180_000));
+    // Guard against abandoned POST /api/rooms creations where nobody ever connects.
+    // Once at least one player joins, this timer is cleared permanently (zero room expiration).
+    this.unclaimedTimer = setTimeout(() => {
+      if (!this.hasHadPlayer && this.players.size === 0 && !this.closed) {
+        this.closeRoom('Unclaimed room cleaned up.');
+      }
+    }, UNCLAIMED_ROOM_TIMEOUT_MS);
+
     this.startTickLoop();
   }
 
@@ -103,18 +139,31 @@ export class WorldRoom {
     return this.closed;
   }
 
-  canJoin(reconnectToken?: string): { ok: boolean; code?: 'ROOM_FULL' | 'ROOM_NOT_FOUND'; reason?: string } {
+  canJoin(
+    reconnectToken?: string,
+    clientId?: string,
+  ): { ok: boolean; code?: 'ROOM_FULL' | 'ROOM_NOT_FOUND'; reason?: string } {
     if (this.closed) {
       return { ok: false, code: 'ROOM_NOT_FOUND', reason: 'This room has been closed.' };
     }
-    if (reconnectToken) {
+    const cleanClientId =
+      typeof clientId === 'string' && clientId.trim().length > 0 ? clientId.trim().slice(0, 64) : null;
+    if (reconnectToken || cleanClientId) {
       for (const session of this.players.values()) {
-        if (session.reconnectToken === reconnectToken) {
+        const tokenMatch = Boolean(
+          typeof reconnectToken === 'string' &&
+            reconnectToken.length > 0 &&
+            timingSafeEqualStr(session.reconnectToken, reconnectToken),
+        );
+        const clientMatch = Boolean(
+          cleanClientId && session.clientId && timingSafeEqualStr(session.clientId, cleanClientId),
+        );
+        if (tokenMatch || clientMatch) {
           return { ok: true };
         }
       }
     }
-    if (this.players.size >= MAX_PLAYERS_PER_ROOM) {
+    if (this.connectedCount >= MAX_PLAYERS_PER_ROOM) {
       return {
         ok: false,
         code: 'ROOM_FULL',
@@ -129,6 +178,7 @@ export class WorldRoom {
     rawName: unknown,
     rawCharacterType: unknown,
     reconnectToken?: string,
+    rawClientId?: unknown,
   ): PlayerSession | null {
     if (this.closed) return null;
 
@@ -144,13 +194,27 @@ export class WorldRoom {
 
     const characterType = sanitizeCharacterType(rawCharacterType);
     const appearance = getCanonicalAppearance(characterType);
+    const clientId =
+      typeof rawClientId === 'string' && rawClientId.trim().length > 0
+        ? rawClientId.trim().slice(0, 64)
+        : null;
 
-    this.cancelEmptyCleanup();
-
-    // Attempt temporary reconnection if token matches
-    if (reconnectToken) {
+    // 1. Seamless reconnection by reconnectToken or same-tab clientId (constant-time check)
+    if (reconnectToken || clientId) {
       for (const session of this.players.values()) {
-        if (session.reconnectToken === reconnectToken) {
+        const tokenMatch = Boolean(
+          typeof reconnectToken === 'string' &&
+            reconnectToken.length > 0 &&
+            timingSafeEqualStr(session.reconnectToken, reconnectToken),
+        );
+        const clientMatch = Boolean(
+          clientId && session.clientId && timingSafeEqualStr(session.clientId, clientId),
+        );
+        if (tokenMatch || clientMatch) {
+          if (this.unclaimedTimer) {
+            clearTimeout(this.unclaimedTimer);
+            this.unclaimedTimer = null;
+          }
           if (session.disconnectTimer) {
             clearTimeout(session.disconnectTimer);
             session.disconnectTimer = null;
@@ -163,18 +227,21 @@ export class WorldRoom {
             }
           }
           session.socket = socket;
+          session.clientId = clientId ?? session.clientId;
+          session.disconnectedAt = null;
           session.state.connected = true;
           session.state.name = nickCheck.cleaned;
           session.state.characterType = characterType;
           session.state.appearance = appearance;
           session.state.expression = appearance.expression;
+          this.hasHadPlayer = true;
 
           this.sendToSocket(socket, {
             type: 'joined',
             playerId: session.state.id,
             reconnectToken: session.reconnectToken,
             snapshot: this.buildSnapshot(),
-            chatHistory: this.chatHistory,
+            chatHistory: [...this.chatHistory],
           });
           this.broadcast({ type: 'player_joined', player: session.state }, session.state.id);
           return session;
@@ -182,7 +249,16 @@ export class WorldRoom {
       }
     }
 
-    if (this.players.size >= MAX_PLAYERS_PER_ROOM) {
+    // 2. Evict any disconnected ghost session with the same nickname so a refreshed client never duplicates
+    const lowerNick = nickCheck.cleaned.toLowerCase();
+    for (const [existingId, existingSession] of Array.from(this.players.entries())) {
+      if (!existingSession.state.connected && existingSession.state.name.toLowerCase() === lowerNick) {
+        this.removeDisconnectedGhost(existingId);
+      }
+    }
+
+    // 3. Reject if room already has 4 actively connected players
+    if (this.connectedCount >= MAX_PLAYERS_PER_ROOM) {
       this.sendToSocket(socket, {
         type: 'error',
         code: 'ROOM_FULL',
@@ -191,7 +267,25 @@ export class WorldRoom {
       return null;
     }
 
+    // 4. If capacity is occupied only by a disconnected ghost slot, evict the oldest disconnected ghost
+    while (this.players.size >= MAX_PLAYERS_PER_ROOM) {
+      let oldestGhostId: string | null = null;
+      let oldestTs = Infinity;
+      for (const [id, sess] of this.players.entries()) {
+        if (!sess.state.connected) {
+          const ts = sess.disconnectedAt ?? 0;
+          if (ts < oldestTs) {
+            oldestTs = ts;
+            oldestGhostId = id;
+          }
+        }
+      }
+      if (!oldestGhostId) break;
+      this.removeDisconnectedGhost(oldestGhostId);
+    }
+
     const playerId = `p_${crypto.randomBytes(6).toString('hex')}`;
+    const publicId = this.generateUniquePublicId();
     const newToken = crypto.randomBytes(16).toString('hex');
 
     const isHost = this.hostId === null || this.players.size === 0;
@@ -204,6 +298,7 @@ export class WorldRoom {
 
     const state: PlayerNetworkState = {
       id: playerId,
+      publicId,
       name: nickCheck.cleaned,
       characterType,
       isHost,
@@ -218,6 +313,8 @@ export class WorldRoom {
       sittingAt: null,
       activeRide: null,
       holdingItem: null,
+      interactingWith: null,
+      interactionMode: 'none',
       connected: true,
       lastEmoteAt: 0,
     };
@@ -226,20 +323,30 @@ export class WorldRoom {
       state,
       socket,
       reconnectToken: newToken,
+      clientId,
+      disconnectedAt: null,
       disconnectTimer: null,
       waveClearTimer: null,
       chatTimestamps: [],
+      emoteTimestamps: [],
+      profileUpdateTimestamps: [],
+      musicTimestamps: [],
       lastMoveAt: Date.now(),
     };
 
     this.players.set(playerId, session);
+    this.hasHadPlayer = true;
+    if (this.unclaimedTimer) {
+      clearTimeout(this.unclaimedTimer);
+      this.unclaimedTimer = null;
+    }
 
     this.sendToSocket(socket, {
       type: 'joined',
       playerId,
       reconnectToken: newToken,
       snapshot: this.buildSnapshot(),
-      chatHistory: this.chatHistory,
+      chatHistory: [...this.chatHistory],
     });
 
     this.broadcast({ type: 'player_joined', player: state }, playerId);
@@ -252,6 +359,9 @@ export class WorldRoom {
     if (!session) return;
 
     switch (msg.type) {
+      case 'leave_room':
+        this.handleDisconnect(playerId, true);
+        break;
       case 'move':
         this.handleMove(session, msg);
         break;
@@ -264,11 +374,17 @@ export class WorldRoom {
       case 'interact':
         this.handleInteract(session, msg.objectId, msg.action, msg.seatPos, msg.standPos);
         break;
+      case 'player_interact_state':
+        this.handlePlayerInteractState(session, msg.targetPlayerId, msg.mode);
+        break;
       case 'chat':
         this.handleChat(session, msg.text);
         break;
+      case 'music_control':
+        this.handleMusicControl(session, msg.action, msg.trackIndex);
+        break;
       case 'close_room':
-        if (session.state.id === this.hostId) {
+        if (session.state.id === this.hostId && session.state.isHost) {
           this.closeRoom('The host closed this room.');
         } else {
           this.sendToSession(session, {
@@ -288,14 +404,34 @@ export class WorldRoom {
     }
   }
 
-  handleDisconnect(playerId: string, immediate = false): void {
+  handleDisconnect(playerId: string, immediate = false, expectedSocket?: WebSocket): void {
     const session = this.players.get(playerId);
     if (!session) return;
+    if (expectedSocket && session.socket && session.socket !== expectedSocket) {
+      return;
+    }
 
     session.socket = null;
     session.state.connected = false;
+    session.disconnectedAt = Date.now();
     session.state.anim = 'idle';
     session.state.upperEmote = 'none';
+    session.state.interactingWith = null;
+    session.state.interactionMode = 'none';
+
+    // Clear anyone targeting this disconnected player
+    for (const other of this.players.values()) {
+      if (other.state.interactingWith === playerId) {
+        other.state.interactingWith = null;
+        other.state.interactionMode = 'none';
+      }
+    }
+
+    // When the final connected player disconnects or leaves, immediately destroy the room
+    if (this.hasHadPlayer && this.connectedCount === 0) {
+      this.closeRoom('All players left the room.');
+      return;
+    }
 
     if (immediate) {
       this.finalizePlayerRemoval(playerId);
@@ -315,13 +451,11 @@ export class WorldRoom {
     if (session.disconnectTimer) {
       clearTimeout(session.disconnectTimer);
     }
+
+    // Other connected players remain: preserve room & short reconnect grace for abrupt drops
     session.disconnectTimer = setTimeout(() => {
       this.finalizePlayerRemoval(playerId);
     }, RECONNECT_GRACE_MS);
-
-    if (this.connectedCount === 0) {
-      this.scheduleEmptyCleanup(this.emptyExpiryMs);
-    }
   }
 
   closeRoom(reason: string): void {
@@ -343,13 +477,28 @@ export class WorldRoom {
     }
 
     this.players.clear();
+    this.usedPublicIds.clear();
     this.objects.clear();
+    this.chatHistory = [];
+    this.musicState = {
+      trackIndex: 0,
+      isPlaying: false,
+      startedAtServerTime: Date.now(),
+      offsetSeconds: 0,
+      updatedBy: null,
+      updatedByName: null,
+    };
+    this.hostId = null;
+
+    if (this.unclaimedTimer) {
+      clearTimeout(this.unclaimedTimer);
+      this.unclaimedTimer = null;
+    }
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
-    this.cancelEmptyCleanup();
-    this.onExpired(this.roomCode);
+    this.onDisposed(this.roomCode);
   }
 
   private finalizePlayerRemoval(playerId: string): void {
@@ -367,6 +516,19 @@ export class WorldRoom {
 
     this.releasePlayerObjects(playerId);
     this.players.delete(playerId);
+
+    for (const other of this.players.values()) {
+      if (other.state.interactingWith === playerId) {
+        other.state.interactingWith = null;
+        other.state.interactionMode = 'none';
+      }
+    }
+
+    // Immediate room disposal when no connected players remain
+    if (this.hasHadPlayer && (this.players.size === 0 || this.connectedCount === 0)) {
+      this.closeRoom('All players left the room.');
+      return;
+    }
 
     let newHostId: string | undefined;
     if (this.hostId === playerId) {
@@ -389,9 +551,29 @@ export class WorldRoom {
       permanent: true,
       newHostId,
     });
+  }
 
-    if (this.players.size === 0) {
-      this.scheduleEmptyCleanup(this.emptyExpiryMs);
+  private removeDisconnectedGhost(playerId: string): void {
+    const session = this.players.get(playerId);
+    if (!session || session.state.connected) return;
+    if (session.disconnectTimer) {
+      clearTimeout(session.disconnectTimer);
+      session.disconnectTimer = null;
+    }
+    if (session.waveClearTimer) {
+      clearTimeout(session.waveClearTimer);
+      session.waveClearTimer = null;
+    }
+    this.releasePlayerObjects(playerId);
+    this.players.delete(playerId);
+    if (this.hostId === playerId) {
+      const next = Array.from(this.players.values()).find((p) => p.state.connected);
+      if (next) {
+        this.hostId = next.state.id;
+        next.state.isHost = true;
+      } else {
+        this.hostId = null;
+      }
     }
   }
 
@@ -419,14 +601,14 @@ export class WorldRoom {
       return;
     }
 
-    // Upper-body wave emote can update even while seated or moving
     if (typeof msg.upperEmote === 'string' && VALID_UPPER_EMOTES.has(msg.upperEmote)) {
       session.state.upperEmote = msg.upperEmote;
     }
 
-    // CRITICAL FIX: Never let a stale movement packet overwrite a seated/riding player's position or 'sit' animation!
     if (session.state.sittingAt !== null || session.state.activeRide !== null) {
-      session.state.anim = 'sit';
+      if (session.state.anim !== 'sleep') {
+        session.state.anim = 'sit';
+      }
       return;
     }
 
@@ -454,6 +636,70 @@ export class WorldRoom {
     if (typeof msg.anim === 'string' && VALID_ANIMS.has(msg.anim)) {
       session.state.anim = msg.anim;
     }
+
+    // Clear stale server-side player interaction targets if players move out of interaction range
+    const maxInteractDist = MAX_INTERACT_RADIUS + 2.0;
+    if (session.state.interactingWith) {
+      const target = this.players.get(session.state.interactingWith);
+      if (
+        !target ||
+        !target.state.connected ||
+        Math.hypot(target.state.x - clampedX, target.state.z - clampedZ) > maxInteractDist
+      ) {
+        session.state.interactingWith = null;
+        session.state.interactionMode = 'none';
+      }
+    }
+    for (const other of this.players.values()) {
+      if (other.state.interactingWith === session.state.id) {
+        if (Math.hypot(other.state.x - clampedX, other.state.z - clampedZ) > maxInteractDist) {
+          other.state.interactingWith = null;
+          other.state.interactionMode = 'none';
+        }
+      }
+    }
+  }
+
+  private handlePlayerInteractState(
+    session: PlayerSession,
+    targetPlayerId: unknown,
+    mode: unknown,
+  ): void {
+    if (
+      targetPlayerId === null ||
+      mode === 'none' ||
+      typeof targetPlayerId !== 'string' ||
+      (mode !== 'targeted' && mode !== 'chatting')
+    ) {
+      session.state.interactingWith = null;
+      session.state.interactionMode = 'none';
+      this.broadcastSnapshot();
+      return;
+    }
+
+    const target = this.players.get(targetPlayerId);
+    if (!target || !target.state.connected || target.state.id === session.state.id) {
+      session.state.interactingWith = null;
+      session.state.interactionMode = 'none';
+      this.broadcastSnapshot();
+      return;
+    }
+
+    // Server-side range validation (allow small latency margin above MAX_INTERACT_RADIUS)
+    const dist = Math.hypot(
+      target.state.x - session.state.x,
+      target.state.z - session.state.z,
+    );
+    if (dist > MAX_INTERACT_RADIUS + 1.5) {
+      session.state.interactingWith = null;
+      session.state.interactionMode = 'none';
+      this.broadcastSnapshot();
+      return;
+    }
+
+    session.state.interactingWith = targetPlayerId;
+    session.state.interactionMode = mode;
+    this.broadcastSnapshot();
   }
 
   private handleUpdateProfile(
@@ -461,6 +707,15 @@ export class WorldRoom {
     rawName: unknown,
     rawCharacterType: unknown,
   ): void {
+    const now = Date.now();
+    session.profileUpdateTimestamps = session.profileUpdateTimestamps.filter(
+      (ts) => now - ts < PROFILE_UPDATE_WINDOW_MS,
+    );
+    if (session.profileUpdateTimestamps.length >= PROFILE_UPDATE_MAX_PER_WINDOW) {
+      return;
+    }
+    session.profileUpdateTimestamps.push(now);
+
     const nickCheck = validateNickname(rawName);
     if (nickCheck.valid) {
       session.state.name = nickCheck.cleaned;
@@ -480,12 +735,18 @@ export class WorldRoom {
   ): void {
     if (emote !== 'wave' && emote !== 'highfive' && emote !== 'dance') return;
 
-    session.state.lastEmoteAt = Date.now();
+    const now = Date.now();
+    session.emoteTimestamps = session.emoteTimestamps.filter((ts) => now - ts < EMOTE_WINDOW_MS);
+    if (session.emoteTimestamps.length >= EMOTE_MAX_PER_WINDOW) {
+      return;
+    }
+    session.emoteTimestamps.push(now);
+    session.state.lastEmoteAt = now;
 
     if (emote === 'wave') {
-      // Hand wave plays on upper-body layer so walking/running/sitting continue seamlessly
       session.state.upperEmote = 'wave';
-      session.state.expression = expression && VALID_EXPRESSIONS.has(expression) ? expression : 'happy';
+      session.state.expression =
+        expression && VALID_EXPRESSIONS.has(expression) ? expression : 'happy';
       if (session.waveClearTimer) clearTimeout(session.waveClearTimer);
       session.waveClearTimer = setTimeout(() => {
         session.state.upperEmote = 'none';
@@ -495,7 +756,6 @@ export class WorldRoom {
       return;
     }
 
-    // Full-body emotes (dance, highfive) only play when not seated/riding
     if (session.state.sittingAt || session.state.activeRide) return;
 
     session.state.anim = emote;
@@ -512,7 +772,7 @@ export class WorldRoom {
         if (other.state.id === session.state.id || !other.state.connected) continue;
         const dx = other.state.x - session.state.x;
         const dz = other.state.z - session.state.z;
-        if (dx * dx + dz * dz <= 9.0) {
+        if (dx * dx + dz * dz <= 16.0) {
           this.emitWorldEvent({
             id: `ev_${crypto.randomBytes(4).toString('hex')}`,
             kind: 'highfive_spark',
@@ -537,19 +797,27 @@ export class WorldRoom {
     seatPos?: SeatTransform,
     standPos?: SeatTransform,
   ): void {
-    if (typeof objectId !== 'string' || objectId.length === 0 || objectId.length > 64) {
+    if (typeof objectId !== 'string' || !VALID_INTERACTIVE_OBJECT_IDS.has(objectId)) {
+      this.sendToSession(session, {
+        type: 'error',
+        code: 'BAD_REQUEST',
+        message: 'Unknown interactive object.',
+      });
       return;
     }
 
     const playerId = session.state.id;
 
-    if (action === 'sit') {
+    if (action === 'sit' || action === 'sleep') {
       const existing = this.objects.get(objectId);
       if (existing && existing.occupiedBy && existing.occupiedBy !== playerId) {
         this.sendToSession(session, {
           type: 'error',
           code: 'OBJECT_OCCUPIED',
-          message: 'Someone else is already sitting here.',
+          message:
+            action === 'sleep'
+              ? 'Someone else is already sleeping in this bed.'
+              : 'Someone else is already sitting here.',
         });
         return;
       }
@@ -557,27 +825,41 @@ export class WorldRoom {
       this.objects.set(objectId, { id: objectId, occupiedBy: playerId, active: true });
       session.state.sittingAt = objectId;
       session.state.activeRide = null;
-      session.state.anim = 'sit';
+      session.state.anim = action === 'sleep' ? 'sleep' : 'sit';
       if (isValidTransform(seatPos)) {
-        session.state.x = Math.max(-WORLD_BOUND_LIMIT, Math.min(WORLD_BOUND_LIMIT, seatPos.x));
-        session.state.y = Math.max(-0.5, Math.min(6, seatPos.y));
-        session.state.z = Math.max(-WORLD_BOUND_LIMIT, Math.min(WORLD_BOUND_LIMIT, seatPos.z));
-        session.state.rotY = seatPos.rotY;
+        const clampedX = Math.max(-WORLD_BOUND_LIMIT, Math.min(WORLD_BOUND_LIMIT, seatPos.x));
+        const clampedY = Math.max(-0.5, Math.min(6, seatPos.y));
+        const clampedZ = Math.max(-WORLD_BOUND_LIMIT, Math.min(WORLD_BOUND_LIMIT, seatPos.z));
+        // Prevent forged teleportation via interact payload when player is already near the world object
+        const dist = Math.hypot(clampedX - session.state.x, clampedZ - session.state.z);
+        if (dist <= MAX_INTERACT_TELEPORT_DIST) {
+          session.state.x = clampedX;
+          session.state.y = clampedY;
+          session.state.z = clampedZ;
+          session.state.rotY = seatPos.rotY;
+        }
       }
       this.broadcastSnapshot();
       return;
     }
 
-    if (action === 'stand' || action === 'leave_ride') {
+    if (action === 'stand' || action === 'wake' || action === 'leave_ride') {
+      const wasLocked = session.state.sittingAt !== null || session.state.activeRide !== null;
       this.releasePlayerObjects(playerId);
       session.state.sittingAt = null;
       session.state.activeRide = null;
       session.state.anim = 'idle';
-      if (isValidTransform(standPos)) {
-        session.state.x = Math.max(-WORLD_BOUND_LIMIT, Math.min(WORLD_BOUND_LIMIT, standPos.x));
-        session.state.y = Math.max(-0.5, Math.min(6, standPos.y));
-        session.state.z = Math.max(-WORLD_BOUND_LIMIT, Math.min(WORLD_BOUND_LIMIT, standPos.z));
-        session.state.rotY = standPos.rotY;
+      if (wasLocked && isValidTransform(standPos)) {
+        const clampedX = Math.max(-WORLD_BOUND_LIMIT, Math.min(WORLD_BOUND_LIMIT, standPos.x));
+        const clampedY = Math.max(-0.5, Math.min(6, standPos.y));
+        const clampedZ = Math.max(-WORLD_BOUND_LIMIT, Math.min(WORLD_BOUND_LIMIT, standPos.z));
+        const dist = Math.hypot(clampedX - session.state.x, clampedZ - session.state.z);
+        if (dist <= MAX_INTERACT_TELEPORT_DIST) {
+          session.state.x = clampedX;
+          session.state.y = clampedY;
+          session.state.z = clampedZ;
+          session.state.rotY = standPos.rotY;
+        }
       }
       this.broadcastSnapshot();
       return;
@@ -684,12 +966,13 @@ export class WorldRoom {
 
   private handleChat(session: PlayerSession, rawText: unknown): void {
     if (typeof rawText !== 'string') return;
-    const text = rawText.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+    // Strip control chars only; no word limit, only server payload safety cap
+    const text = rawText.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim();
     if (text.length === 0 || text.length > MAX_CHAT_LENGTH) {
       this.sendToSession(session, {
         type: 'error',
         code: 'BAD_REQUEST',
-        message: `Chat messages must be 1–${MAX_CHAT_LENGTH} characters.`,
+        message: 'Message cannot be empty or exceed server safety limits.',
       });
       return;
     }
@@ -714,12 +997,117 @@ export class WorldRoom {
       timestamp: now,
     };
 
+    // Strict FIFO queue capped at MAX_ROOM_CHAT_MESSAGES (6) shared across all players in room
     this.chatHistory.push(message);
-    if (this.chatHistory.length > MAX_CHAT_HISTORY) {
+    while (this.chatHistory.length > MAX_ROOM_CHAT_MESSAGES) {
       this.chatHistory.shift();
     }
 
-    this.broadcast({ type: 'chat_message', message });
+    this.broadcast({
+      type: 'chat_message',
+      message,
+      chatHistory: [...this.chatHistory],
+    });
+  }
+
+  private handleMusicControl(
+    session: PlayerSession,
+    action: unknown,
+    rawTrackIndex?: unknown,
+  ): void {
+    if (
+      action !== 'select' &&
+      action !== 'play' &&
+      action !== 'pause' &&
+      action !== 'next' &&
+      action !== 'prev'
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    session.musicTimestamps = session.musicTimestamps.filter((ts) => now - ts < MUSIC_WINDOW_MS);
+    if (session.musicTimestamps.length >= MUSIC_MAX_PER_WINDOW) {
+      this.sendToSession(session, {
+        type: 'error',
+        code: 'RATE_LIMITED',
+        message: 'Slow down a moment before changing music again.',
+      });
+      return;
+    }
+    session.musicTimestamps.push(now);
+
+    const trackCount = SHARED_MUSIC_TRACK_SLOTS.length;
+    const currentOffset = this.musicState.isPlaying
+      ? this.musicState.offsetSeconds +
+        Math.max(0, (now - this.musicState.startedAtServerTime) / 1000)
+      : this.musicState.offsetSeconds;
+
+    let nextIndex = this.musicState.trackIndex;
+    let nextPlaying = this.musicState.isPlaying;
+    let nextOffset = currentOffset;
+
+    if (action === 'select') {
+      if (typeof rawTrackIndex !== 'number' || !Number.isInteger(rawTrackIndex)) return;
+      nextIndex = ((rawTrackIndex % trackCount) + trackCount) % trackCount;
+      nextOffset = 0;
+      const slot = SHARED_MUSIC_TRACK_SLOTS[nextIndex];
+      if (!slot || !slot.filePath) {
+        nextPlaying = false;
+      }
+    } else if (action === 'next') {
+      nextIndex = (this.musicState.trackIndex + 1) % trackCount;
+      nextOffset = 0;
+      const slot = SHARED_MUSIC_TRACK_SLOTS[nextIndex];
+      if (!slot || !slot.filePath) {
+        nextPlaying = false;
+      }
+    } else if (action === 'prev') {
+      nextIndex = (this.musicState.trackIndex - 1 + trackCount) % trackCount;
+      nextOffset = 0;
+      const slot = SHARED_MUSIC_TRACK_SLOTS[nextIndex];
+      if (!slot || !slot.filePath) {
+        nextPlaying = false;
+      }
+    } else if (action === 'play') {
+      const slot = SHARED_MUSIC_TRACK_SLOTS[this.musicState.trackIndex];
+      if (!slot || !slot.filePath) {
+        this.musicState = {
+          ...this.musicState,
+          isPlaying: false,
+          startedAtServerTime: now,
+          offsetSeconds: 0,
+          updatedBy: session.state.id,
+          updatedByName: session.state.name,
+        };
+        this.sendToSession(session, {
+          type: 'error',
+          code: 'BAD_REQUEST',
+          message: `${slot?.label ?? 'Selected track'} audio file has not been uploaded yet.`,
+        });
+        this.broadcast({ type: 'music_state', music: this.musicState, serverTime: now });
+        return;
+      }
+      nextPlaying = true;
+    } else if (action === 'pause') {
+      nextPlaying = false;
+    }
+
+    this.musicState = {
+      trackIndex: nextIndex,
+      isPlaying: nextPlaying,
+      startedAtServerTime: now,
+      offsetSeconds: Math.max(0, Number.isFinite(nextOffset) ? nextOffset : 0),
+      updatedBy: session.state.id,
+      updatedByName: session.state.name,
+    };
+
+    // Broadcast ONLY minimal music sync metadata (never audio bytes), strictly isolated to this room
+    this.broadcast({
+      type: 'music_state',
+      music: this.musicState,
+      serverTime: now,
+    });
   }
 
   private releasePlayerObjects(playerId: string): void {
@@ -728,6 +1116,19 @@ export class WorldRoom {
         this.objects.set(objId, { id: objId, occupiedBy: null, active: false });
       }
     }
+  }
+
+  private generateUniquePublicId(): string {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const candidate = `P-${crypto.randomInt(1000, 10000)}`;
+      if (!this.usedPublicIds.has(candidate)) {
+        this.usedPublicIds.add(candidate);
+        return candidate;
+      }
+    }
+    const fallback = `P-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    this.usedPublicIds.add(fallback);
+    return fallback;
   }
 
   private findAvailableSpawnIndex(): number {
@@ -756,6 +1157,7 @@ export class WorldRoom {
       players: Array.from(this.players.values()).map((s) => s.state),
       objects: objectsRecord,
       gazeboLightsOn: this.gazeboLightsOn,
+      music: { ...this.musicState },
       serverTime: Date.now(),
     };
   }
@@ -772,22 +1174,6 @@ export class WorldRoom {
     this.tickTimer = setInterval(() => {
       this.broadcastSnapshot();
     }, SERVER_TICK_MS);
-  }
-
-  private scheduleEmptyCleanup(delayMs: number): void {
-    this.cancelEmptyCleanup();
-    this.emptyTimer = setTimeout(() => {
-      if (this.connectedCount === 0 && !this.closed) {
-        this.closeRoom('Room expired after inactivity.');
-      }
-    }, delayMs);
-  }
-
-  private cancelEmptyCleanup(): void {
-    if (this.emptyTimer) {
-      clearTimeout(this.emptyTimer);
-      this.emptyTimer = null;
-    }
   }
 
   private sendToSession(session: PlayerSession, payload: ServerMessage): void {
