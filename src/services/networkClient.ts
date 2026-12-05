@@ -122,6 +122,11 @@ async function parseJsonApiResponse<T>(res: Response, endpoint: string): Promise
   const trimmed = rawText.trim();
 
   if (trimmed.length === 0) {
+    if (res.status === 405 || (res.status === 404 && endpoint.startsWith('/api/'))) {
+      throw new Error(
+        `Multiplayer backend is not configured for ${endpoint} (HTTP ${res.status}). Deploy server.ts on a persistent Node.js host (Render/Railway/Fly.io) and set VITE_MULTIPLAYER_URL & VITE_WS_URL in Vercel, then redeploy.`,
+      );
+    }
     throw new Error(`Multiplayer server returned an empty response (${res.status}) for ${endpoint}.`);
   }
 
