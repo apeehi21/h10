@@ -143,6 +143,44 @@ async function parseJsonApiResponse<T>(res: Response, endpoint: string): Promise
   );
 }
 
+function extractApiErrorMessage(
+  data: unknown,
+  status: number,
+  endpoint: string,
+  fallback: string,
+): string {
+  // Detect Vercel / static-host 404 or 405 when VITE_MULTIPLAYER_URL is not configured
+  if ((status === 404 || status === 405) && endpoint.startsWith('/api/')) {
+    const isOurServerJson =
+      data &&
+      typeof data === 'object' &&
+      ('valid' in data || typeof (data as Record<string, unknown>).error === 'string');
+    if (!isOurServerJson) {
+      return `Multiplayer backend is not connected yet (HTTP ${status} at ${endpoint}). Deploy server.ts on Render/Railway/Fly.io, add VITE_MULTIPLAYER_URL & VITE_WS_URL in Vercel Environment Variables, and redeploy.`;
+    }
+  }
+
+  if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>;
+    if (typeof obj.error === 'string' && obj.error.trim()) {
+      return obj.error.trim();
+    }
+    if (
+      obj.error &&
+      typeof obj.error === 'object' &&
+      typeof (obj.error as Record<string, unknown>).message === 'string'
+    ) {
+      const nested = String((obj.error as Record<string, unknown>).message).trim();
+      if (nested) return nested;
+    }
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      return obj.message.trim();
+    }
+  }
+
+  return fallback;
+}
+
 export async function createPrivateRoom(signal?: AbortSignal): Promise<CreateRoomResponse> {
   const apiBase = getApiBaseUrl();
   const endpoint = `${apiBase}/api/rooms`;
@@ -157,12 +195,12 @@ export async function createPrivateRoom(signal?: AbortSignal): Promise<CreateRoo
     body: JSON.stringify({}),
     signal,
   });
-  const data = await parseJsonApiResponse<Partial<CreateRoomResponse> & { error?: string }>(
+  const data = await parseJsonApiResponse<Partial<CreateRoomResponse> & Record<string, unknown>>(
     res,
     endpoint,
   );
   if (!res.ok || !data.roomCode) {
-    throw new Error(data.error ?? 'Could not create private room.');
+    throw new Error(extractApiErrorMessage(data, res.status, endpoint, 'Could not create private room.'));
   }
   return {
     roomCode: data.roomCode,
@@ -187,7 +225,16 @@ export async function validateRoomCode(
     body: JSON.stringify({}),
     signal,
   });
-  return await parseJsonApiResponse<ValidateRoomResponse>(res, endpoint);
+  const data = await parseJsonApiResponse<ValidateRoomResponse & Record<string, unknown>>(
+    res,
+    endpoint,
+  );
+  if (typeof data.valid !== 'boolean') {
+    throw new Error(
+      extractApiErrorMessage(data, res.status, endpoint, 'Could not validate room code.'),
+    );
+  }
+  return data;
 }
 
 function getOrCreateTabClientId(): string {
