@@ -140,6 +140,41 @@ export const PHOTO_ARCH_PILLARS: ReadonlyArray<[number, number]> = [
   [27.3, 7.2],
 ];
 
+// Single-source-of-truth Christmas Theme placements shared with ChristmasThemeBuilder
+export const CHRISTMAS_TREE_POSITIONS: ReadonlyArray<{
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  scale: number;
+  hasPointLight?: boolean;
+}> = [
+  { id: 'xmas_tree_courtyard', x: 8.6, y: 0, z: 1.4, scale: 1.35, hasPointLight: true },
+  { id: 'xmas_tree_house', x: -7.8, y: 0.18, z: -10.4, scale: 0.74 },
+  { id: 'xmas_tree_cafe', x: -14.6, y: 0, z: 4.6, scale: 1.0 },
+  { id: 'xmas_tree_garden', x: 18.6, y: 0, z: -7.8, scale: 1.05 },
+  { id: 'xmas_tree_fair', x: 29.2, y: 0, z: -16.8, scale: 1.15, hasPointLight: true },
+];
+
+export const CHRISTMAS_PORCH_TREES: ReadonlyArray<{ id: string; x: number; z: number }> = [
+  { id: 'xmas_porch_tree_l', x: -2.95, z: -6.75 },
+  { id: 'xmas_porch_tree_r', x: 2.95, z: -6.75 },
+];
+
+export const CHRISTMAS_SNOWMAN_POSITIONS: ReadonlyArray<{
+  id: string;
+  x: number;
+  z: number;
+  rotY: number;
+}> = [
+  { id: 'xmas_snowman_courtyard', x: -7.4, z: 2.8, rotY: 0.65 },
+  { id: 'xmas_snowman_beach', x: -10.8, z: 23.2, rotY: 0.45 },
+  { id: 'xmas_snowman_garden', x: 20.8, z: 5.6, rotY: -0.5 },
+];
+
+export const CHRISTMAS_SLEIGH_POS = { x: -9.8, y: 0, z: 11.4, rotY: 0.55 };
+export const CHRISTMAS_FIREPLACE_POS = { x: 0, y: 0.18, z: -19.05 };
+
 export const WORLD_COLLIDERS: ColliderBox[] = [
   // Romantic House walls (open front doorway between x = -2.2 and x = 2.2 at z = -8)
   { id: 'house_front_l', minX: -10.5, maxX: -2.2, minZ: -8.6, maxZ: -7.4, maxY: 6.5, category: 'solid' },
@@ -179,6 +214,9 @@ export const WORLD_COLLIDERS: ColliderBox[] = [
   { id: 'beach_lounger_1_col', minX: -8.1, maxX: -6.9, minZ: 26.4, maxZ: 28.6, maxY: 1.2, category: 'solid' },
   { id: 'beach_lounger_2_col', minX: -5.1, maxX: -3.9, minZ: 26.4, maxZ: 28.6, maxY: 1.2, category: 'solid' },
   { id: 'beach_campfire_log_col', minX: 5.78, maxX: 8.62, minZ: 23.28, maxZ: 23.92, maxY: 0.5, category: 'jumpable' },
+
+  // Romantic House Christmas Fireplace hearth
+  { id: 'xmas_house_fireplace', minX: -1.65, maxX: 1.65, minZ: -19.6, maxZ: -18.35, maxY: 3.4, category: 'solid' },
 ];
 
 export const WORLD_CYLINDER_COLLIDERS: ColliderCylinder[] = [
@@ -273,6 +311,46 @@ export const WORLD_CYLINDER_COLLIDERS: ColliderCylinder[] = [
     maxY: 2.1,
     category: 'solid' as ObstacleCategory,
   })),
+
+  // Christmas Hero Trees (synced 1:1 with ChristmasThemeBuilder)
+  ...CHRISTMAS_TREE_POSITIONS.map((t) => ({
+    id: t.id,
+    x: t.x,
+    z: t.z,
+    radius: 1.22 * t.scale,
+    maxY: 5.2 * t.scale,
+    category: 'solid' as ObstacleCategory,
+  })),
+
+  // Romantic House Porch Mini Christmas Trees
+  ...CHRISTMAS_PORCH_TREES.map((t) => ({
+    id: t.id,
+    x: t.x,
+    z: t.z,
+    radius: 0.52,
+    maxY: 2.1,
+    category: 'solid' as ObstacleCategory,
+  })),
+
+  // Festive Snowmen
+  ...CHRISTMAS_SNOWMAN_POSITIONS.map((s) => ({
+    id: s.id,
+    x: s.x,
+    z: s.z,
+    radius: 0.6,
+    maxY: 2.2,
+    category: 'solid' as ObstacleCategory,
+  })),
+
+  // Santa's Gift Sleigh
+  {
+    id: 'xmas_sleigh',
+    x: CHRISTMAS_SLEIGH_POS.x,
+    z: CHRISTMAS_SLEIGH_POS.z,
+    radius: 1.55,
+    maxY: 1.85,
+    category: 'solid',
+  },
 ];
 
 export const INTERACTIVE_OBJECTS: InteractiveObjectDef[] = [

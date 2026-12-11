@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { GraphicsQuality } from '../types/game.ts';
 import type { ProceduralTextureSet } from './textures.ts';
+import { ChristmasThemeBuilder } from './ChristmasThemeBuilder.ts';
 import {
   DOG_POS,
   FERRIS_CABIN_COUNT,
@@ -40,6 +41,7 @@ export class WorldBuilder {
   private sceneFog: THREE.FogExp2 | null = null;
   private graphicsQuality: GraphicsQuality = 'high';
   private updateFrameCount = 0;
+  private christmasTheme!: ChristmasThemeBuilder;
 
   constructor(
     scene: THREE.Scene,
@@ -56,6 +58,9 @@ export class WorldBuilder {
     this.buildTreesAndLampPosts(isSoftwareGl);
     this.buildRocks(isSoftwareGl);
     this.buildAmbientParticles(isSoftwareGl);
+
+    this.christmasTheme = new ChristmasThemeBuilder(isSoftwareGl);
+    this.group.add(this.christmasTheme.group);
 
     scene.add(this.group);
   }
@@ -81,6 +86,7 @@ export class WorldBuilder {
 
     this.fireflyPoints.visible =
       quality === 'high' || (quality === 'medium' && !isSoftwareGl);
+    this.christmasTheme?.setGraphicsQuality(quality, isSoftwareGl);
 
     if (this.sceneFog) {
       this.sceneFog.density =
@@ -106,10 +112,11 @@ export class WorldBuilder {
 
     const palette = [
       new THREE.Color('#ffd166'),
-      new THREE.Color('#ff70a6'),
-      new THREE.Color('#70d6ff'),
-      new THREE.Color('#ff9770'),
-      new THREE.Color('#c77dff'),
+      new THREE.Color('#ef4444'),
+      new THREE.Color('#22c55e'),
+      new THREE.Color('#e0f2fe'),
+      new THREE.Color('#fbbf24'),
+      new THREE.Color('#f472b6'),
     ];
     const baseColor = palette[Math.floor(Math.random() * palette.length)];
     const secondaryColor = palette[(Math.floor(Math.random() * palette.length) + 1) % palette.length];
@@ -240,6 +247,9 @@ export class WorldBuilder {
         1 - fw.age / fw.lifetime,
       );
     }
+
+    // 7. Animated Christmas bells, rotating tree stars, twinkling bulbs & falling snow
+    this.christmasTheme?.update(delta, elapsed);
   }
 
   private buildSkyAndLighting(scene: THREE.Scene, isSoftwareGl: boolean): void {
@@ -517,16 +527,25 @@ export class WorldBuilder {
       house.add(pane);
     }
 
-    // String fairy lights along the front roofline (like reference video)
-    const bulbGeo = new THREE.SphereGeometry(0.11, 8, 8);
-    const bulbMat = new THREE.MeshStandardMaterial({
-      color: '#fff4c2',
-      emissive: '#ffbe4d',
-      emissiveIntensity: 2.2,
-    });
+    // Soft winter snow blanket resting on front roof parapet
+    const houseSnowCap = new THREE.Mesh(
+      new THREE.BoxGeometry(21.65, 0.16, 0.56),
+      new THREE.MeshStandardMaterial({ color: '#eef5ff', roughness: 0.88 }),
+    );
+    houseSnowCap.position.set(0, wallH + 1.32, 6.2);
+    house.add(houseSnowCap);
+
+    // Festive multicolor Christmas string lights along the front roofline
+    const bulbGeo = new THREE.SphereGeometry(0.115, 8, 8);
+    const xmasBulbMats = [
+      new THREE.MeshStandardMaterial({ color: '#fff4c2', emissive: '#ffbe4d', emissiveIntensity: 2.3 }),
+      new THREE.MeshStandardMaterial({ color: '#fecdd3', emissive: '#ef4444', emissiveIntensity: 2.2 }),
+      new THREE.MeshStandardMaterial({ color: '#bbf7d0', emissive: '#22c55e', emissiveIntensity: 2.1 }),
+      new THREE.MeshStandardMaterial({ color: '#e0f2fe', emissive: '#60a5fa', emissiveIntensity: 2.1 }),
+    ];
     for (let i = -9; i <= 9; i++) {
       const sag = Math.abs(Math.sin(i * 0.45)) * 0.35;
-      const bulb = new THREE.Mesh(bulbGeo, bulbMat);
+      const bulb = new THREE.Mesh(bulbGeo, xmasBulbMats[(i + 9) % xmasBulbMats.length]);
       bulb.position.set(i * 1.05, wallH + 0.15 - sag, 6.55);
       house.add(bulb);
     }
@@ -689,7 +708,7 @@ export class WorldBuilder {
     body.receiveShadow = true;
     cafe.add(body);
 
-    // Pitched warm roof
+    // Pitched warm roof + snowy winter frosting
     const roof = new THREE.Mesh(
       new THREE.BoxGeometry(9.6, 0.55, 11.4),
       new THREE.MeshStandardMaterial({ color: '#3b2833', roughness: 0.75 }),
@@ -697,6 +716,13 @@ export class WorldBuilder {
     roof.position.set(-1.0, 4.85, 0);
     roof.castShadow = true;
     cafe.add(roof);
+
+    const cafeSnow = new THREE.Mesh(
+      new THREE.BoxGeometry(9.75, 0.14, 11.55),
+      new THREE.MeshStandardMaterial({ color: '#eef5ff', roughness: 0.88 }),
+    );
+    cafeSnow.position.set(-1.0, 5.18, 0);
+    cafe.add(cafeSnow);
 
     // Striped awning facing east courtyard
     const awning = new THREE.Mesh(
@@ -1117,6 +1143,13 @@ export class WorldBuilder {
     boothRoof.position.set(13.8, 3.2, -23.0);
     this.group.add(boothRoof);
 
+    const boothSnow = new THREE.Mesh(
+      new THREE.BoxGeometry(4.8, 0.12, 3.5),
+      new THREE.MeshStandardMaterial({ color: '#eef5ff', roughness: 0.88 }),
+    );
+    boothSnow.position.set(13.8, 3.45, -23.0);
+    this.group.add(boothSnow);
+
     // Fun Fair Firework Launcher Stand
     this.buildFireworkStand(14.0, 0, -19.5);
 
@@ -1222,6 +1255,24 @@ export class WorldBuilder {
       dog.add(ear);
     }
 
+    // Festive Santa Hat on the courtyard puppy!
+    const santaRed = new THREE.MeshStandardMaterial({ color: '#d62839', roughness: 0.72 });
+    const santaWhite = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.9 });
+    const hatRim = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.04, 7, 14), santaWhite);
+    hatRim.rotation.x = Math.PI / 2;
+    hatRim.position.set(0, 0.75, 0.22);
+    dog.add(hatRim);
+
+    const hatCone = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.28, 10), santaRed);
+    hatCone.position.set(-0.02, 0.88, 0.19);
+    hatCone.rotation.z = 0.24;
+    hatCone.rotation.x = -0.18;
+    dog.add(hatCone);
+
+    const hatPom = new THREE.Mesh(new THREE.SphereGeometry(0.048, 8, 8), santaWhite);
+    hatPom.position.set(-0.06, 1.01, 0.15);
+    dog.add(hatPom);
+
     this.group.add(dog);
   }
 
@@ -1236,9 +1287,12 @@ export class WorldBuilder {
 
     const crown1Geo = new THREE.DodecahedronGeometry(1.65, 1);
     const crown2Geo = new THREE.DodecahedronGeometry(1.2, 1);
-    const crownMat = new THREE.MeshStandardMaterial({ color: '#2f6d58', roughness: 0.82 });
+    const snowCrownGeo = new THREE.DodecahedronGeometry(1.18, 1);
+    const crownMat = new THREE.MeshStandardMaterial({ color: '#245d4a', roughness: 0.84 });
+    const treeSnowMat = new THREE.MeshStandardMaterial({ color: '#ebf3ff', roughness: 0.88 });
     const crowns1 = new THREE.InstancedMesh(crown1Geo, crownMat, treePositions.length);
     const crowns2 = new THREE.InstancedMesh(crown2Geo, crownMat, treePositions.length);
+    const snowCaps = new THREE.InstancedMesh(snowCrownGeo, treeSnowMat, treePositions.length);
     crowns1.castShadow = !isSoftwareGl;
 
     const dummy = new THREE.Object3D();
@@ -1260,15 +1314,22 @@ export class WorldBuilder {
       dummy.updateMatrix();
       crowns2.setMatrixAt(i, dummy.matrix);
 
-      tint.setHSL(0.43 + (i % 3) * 0.02, 0.42, 0.3 + (i % 4) * 0.03);
+      // Gentle frosted snow cap resting atop each perimeter tree
+      dummy.position.set(tx + 0.28 * s, 4.25 * s, tz - 0.22 * s);
+      dummy.scale.set(s * 0.92, s * 0.42, s * 0.92);
+      dummy.updateMatrix();
+      snowCaps.setMatrixAt(i, dummy.matrix);
+
+      tint.setHSL(0.43 + (i % 3) * 0.02, 0.44, 0.27 + (i % 4) * 0.03);
       crowns1.setColorAt(i, tint);
-      crowns2.setColorAt(i, tint.clone().offsetHSL(0, 0, 0.06));
+      crowns2.setColorAt(i, tint.clone().offsetHSL(0, 0, 0.05));
     });
 
     trunks.computeBoundingSphere();
     crowns1.computeBoundingSphere();
     crowns2.computeBoundingSphere();
-    this.group.add(trunks, crowns1, crowns2);
+    snowCaps.computeBoundingSphere();
+    this.group.add(trunks, crowns1, crowns2, snowCaps);
 
     // Warm streetlamp posts along pathways (1:1 synced with WorldData colliders)
     const postMat = new THREE.MeshStandardMaterial({ color: '#2b2438', roughness: 0.4, metalness: 0.7 });

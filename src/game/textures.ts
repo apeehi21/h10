@@ -79,18 +79,32 @@ export function createWorldTextures(maxAnisotropy: number): ProceduralTextureSet
   }
   const walkwayCobble = configureTexture(cobbleCanvas, 4, 14, maxAnisotropy);
 
-  // 3. Twilight Meadow Grass
+  // 3. Starlit Winter Meadow Grass with gentle Christmas frost & snow patches
   const grassCanvas = document.createElement('canvas');
   grassCanvas.width = 256;
   grassCanvas.height = 256;
   const gCtx = grassCanvas.getContext('2d')!;
-  gCtx.fillStyle = '#2d5748';
+  gCtx.fillStyle = '#315953';
   gCtx.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 650; i++) {
+  for (let i = 0; i < 620; i++) {
     const gx = (i * 73) % 256;
     const gy = (i * 139) % 256;
-    gCtx.fillStyle = i % 3 === 0 ? '#366855' : i % 3 === 1 ? '#254a3d' : '#3d745f';
+    gCtx.fillStyle = i % 3 === 0 ? '#3a6b62' : i % 3 === 1 ? '#264b46' : '#43796e';
     gCtx.fillRect(gx, gy, 3, 7);
+  }
+  // Soft powdery snow patches across the meadow
+  for (let i = 0; i < 42; i++) {
+    const sx = (i * 97 + 19) % 256;
+    const sy = (i * 61 + 37) % 256;
+    const sr = 10 + (i % 5) * 6;
+    const sg = gCtx.createRadialGradient(sx, sy, 1, sx, sy, sr);
+    sg.addColorStop(0, 'rgba(236, 246, 255, 0.52)');
+    sg.addColorStop(0.6, 'rgba(226, 240, 255, 0.22)');
+    sg.addColorStop(1, 'rgba(226, 240, 255, 0)');
+    gCtx.fillStyle = sg;
+    gCtx.beginPath();
+    gCtx.arc(sx, sy, sr, 0, Math.PI * 2);
+    gCtx.fill();
   }
   const meadowGrass = configureTexture(grassCanvas, 26, 26, maxAnisotropy);
 
